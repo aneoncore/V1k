@@ -213,13 +213,22 @@ impl EngineManager {
         }
 
         let merged = sampling.merge_defaults(&lm.profile.sampling);
-        let emb_slice = if emb_paths.is_empty() {
-            None
+        let mut combined_temp: Option<PathBuf> = None;
+        let single_emb: Option<PathBuf> = if emb_paths.len() > 1 {
+            let vision = lm.vision.as_ref().expect("vision checked above");
+            let p = vision.combine_embeddings(&emb_paths).await?;
+            combined_temp = Some(p.clone());
+            Some(p)
         } else {
-            Some(emb_paths.as_slice())
+            emb_paths.into_iter().next()
         };
-        lm.engine
-            .generate(&final_ids, max_new, &merged, emb_slice, tx, cancel_rx)
-            .await
+        let res = lm
+            .engine
+            .generate(&final_ids, max_new, &merged, single_emb.as_deref(), tx, cancel_rx)
+            .await;
+        if let Some(tmp) = combined_temp {
+            let _ = tokio::fs::remove_file(tmp).await;
+        }
+        res
     }
 }

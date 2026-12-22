@@ -164,6 +164,24 @@ impl VisionEncoder {
         guard.cache_order.push_back(key);
         Ok((out_path, n_tok))
     }
+
+    /// Concatenate multiple single-image `.sve` files into one combined `.sve` file
+    /// in prompt order (each `.sve` is a self-framing `SVE1` record).
+    pub async fn combine_embeddings(&self, paths: &[PathBuf]) -> Result<PathBuf> {
+        let seq = VISION_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let out_path = self.dir.join(format!("multi-{}.sve", seq));
+        let mut combined = Vec::new();
+        for p in paths {
+            let bytes = tokio::fs::read(p)
+                .await
+                .with_context(|| format!("failed to read embedding file {}", p.display()))?;
+            combined.extend_from_slice(&bytes);
+        }
+        tokio::fs::write(&out_path, &combined)
+            .await
+            .with_context(|| format!("failed to write combined embeddings {}", out_path.display()))?;
+        Ok(out_path)
+    }
 }
 
 fn fnv1a_128(data: &[u8]) -> u128 {

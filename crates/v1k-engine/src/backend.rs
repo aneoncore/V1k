@@ -3,7 +3,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -278,7 +278,7 @@ impl CudaEngine {
         prompt_ids: &[u32],
         max_new: usize,
         sampling: &SamplingParams,
-        embeddings: Option<&[PathBuf]>,
+        embedding_file: Option<&Path>,
         tx: mpsc::UnboundedSender<EngineEvent>,
         mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<()> {
@@ -294,7 +294,7 @@ impl CudaEngine {
                 *self.active_requests.write() += 1;
                 *self.progress.write() = None;
                 let res = self
-                    .run_solo(&mut guard, prompt_ids, max_new, sampling, embeddings, &tx, &mut cancel_rx)
+                    .run_solo(&mut guard, prompt_ids, max_new, sampling, embedding_file, &tx, &mut cancel_rx)
                     .await;
                 *self.progress.write() = None;
                 let mut ar = self.active_requests.write();
@@ -302,7 +302,7 @@ impl CudaEngine {
                 res
             }
             EngineMode::Batch(rt) => {
-                self.run_batch(rt, prompt_ids, max_new, sampling, embeddings, tx, cancel_rx)
+                self.run_batch(rt, prompt_ids, max_new, sampling, embedding_file, tx, cancel_rx)
                     .await
             }
         }
@@ -314,7 +314,7 @@ impl CudaEngine {
         prompt_ids: &[u32],
         max_new: usize,
         sampling: &SamplingParams,
-        embeddings: Option<&[PathBuf]>,
+        embedding_file: Option<&Path>,
         tx: mpsc::UnboundedSender<EngineEvent>,
         mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<()> {
@@ -400,17 +400,8 @@ impl CudaEngine {
             // Format BGEN / BGENI command
             let keys = sampling.to_wire_keys();
             let mut cmd = String::with_capacity(prompt_ids.len() * 7 + 128);
-            if let Some(embs) = embeddings {
-                if !embs.is_empty() {
-                    let joined = embs
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let _ = write!(&mut cmd, "BGENI {} {}{} {} ", slot_id, max_new, keys, joined);
-                } else {
-                    let _ = write!(&mut cmd, "BGEN {} {}{} ", slot_id, max_new, keys);
-                }
+            if let Some(emb) = embedding_file {
+                let _ = write!(&mut cmd, "BGENI {} {}{} {} ", slot_id, max_new, keys, emb.to_string_lossy());
             } else {
                 let _ = write!(&mut cmd, "BGEN {} {}{} ", slot_id, max_new, keys);
             }
@@ -479,23 +470,14 @@ impl CudaEngine {
         prompt_ids: &[u32],
         max_new: usize,
         sampling: &SamplingParams,
-        embeddings: Option<&[PathBuf]>,
+        embedding_file: Option<&Path>,
         tx: &mpsc::UnboundedSender<EngineEvent>,
         cancel_rx: &mut oneshot::Receiver<()>,
     ) -> Result<()> {
         let keys = sampling.to_wire_keys();
         let mut cmd = String::with_capacity(prompt_ids.len() * 7 + 128);
-        if let Some(embs) = embeddings {
-            if !embs.is_empty() {
-                let joined = embs
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let _ = write!(&mut cmd, "GENI {}{} {} ", max_new, keys, joined);
-            } else {
-                let _ = write!(&mut cmd, "GEN {}{} ", max_new, keys);
-            }
+        if let Some(emb) = embedding_file {
+            let _ = write!(&mut cmd, "GENI {}{} {} ", max_new, keys, emb.to_string_lossy());
         } else {
             let _ = write!(&mut cmd, "GEN {}{} ", max_new, keys);
         }
