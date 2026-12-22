@@ -38,7 +38,7 @@ I tried to base benchmarks in reality, not high scores, with contexts frequently
 | **2x V100-32GB** (64 GiB) | 26.77s / 99.4 tok/s | 504 ms / 122.4 tok/s | 132.7 wall tok/s (10.52s) | 58.83s / 89.0 tok/s | 836 ms / 116.0 tok/s | 87.0 wall tok/s (8.00s) |
 | **1x V100-32GB** (NVMe) | 56.94s / 54.3 tok/s | 749 ms / 59.1 tok/s | 77.4 wall tok/s (18.09s) | 99.89s / 57.6 tok/s | 910 ms / 58.8 tok/s | 69.1 wall tok/s (10.13s) |
 | **1x V100-16GB** (RAM-KV + NVMe) | 190.5s / 14.4 tok/s | 1,619 ms / 14.1 tok/s | 10.1 wall tok/s (126.1s) | 381.9s / 10.0 tok/s | 2,084 ms / 9.0 tok/s | 7.4 wall tok/s (94.5s) |
-
+Note: single card 16gb V100 is underperforming; if you only have a single 16gb V100, use strata for the time being. 
 ---
 
 ## What V1k Actually Does Under the Hood (allegedly)
