@@ -43,6 +43,7 @@ struct ActiveSlot {
     prompt_tokens: usize,
     prompt_ms: f64,
     reused_tokens: usize,
+    first_generated: usize,
     first_tok_decode_ms: f64,
     first_finish: String,
     admit_tx: Option<oneshot::Sender<Result<bool>>>,
@@ -64,6 +65,7 @@ struct BatchRuntime {
     state: Arc<RwLock<BatchState>>,
     slot_sem: Arc<Semaphore>,
     admit_lock: Mutex<()>,
+    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 enum EngineMode {
@@ -149,36 +151,74 @@ impl CudaEngine {
         }
         let mut reader = BufReader::new(stdout);
 
+        let startup_timeout_secs: u64 = profile
+            .env
+            .get("V1K_STARTUP_TIMEOUT_SECS")
+            .and_then(|v| v.parse().ok())
+            .or_else(|| {
+                std::env::var("V1K_STARTUP_TIMEOUT_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(300);
+
         let mut max_context = profile.max_context;
         let mut batch_slots: usize = 1;
         let can_stop;
         let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 {
-                bail!("CUDA engine exited before READY");
-            }
-            let trimmed = line.trim();
-            if trimmed.starts_with("INFO ") {
-                for tok in trimmed.split_whitespace().skip(1) {
-                    if let Some(v) = tok.strip_prefix("batch_slots=") {
-                        if let Ok(bs) = v.parse::<usize>() {
-                            batch_slots = bs.max(1);
+        let handshake = tokio::time::timeout(
+            std::time::Duration::from_secs(startup_timeout_secs),
+            async {
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).await?;
+                    if n == 0 {
+                        bail!(
+                            "CUDA engine exited before READY for profile '{}'",
+                            profile.display_name
+                        );
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("INFO ") {
+                        for tok in trimmed.split_whitespace().skip(1) {
+                            if let Some(v) = tok.strip_prefix("batch_slots=") {
+                                if let Ok(bs) = v.parse::<usize>() {
+                                    batch_slots = bs.max(1);
+                                }
+                            }
                         }
+                    } else if trimmed.starts_with("READY") {
+                        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                        if let Some(ctx) = parts.get(1).and_then(|s| s.parse::<usize>().ok()) {
+                            max_context = ctx;
+                        }
+                        let stop = parts.iter().any(|&p| p == "stop");
+                        info!(
+                            "v1k-engine READY: max_ctx={} can_stop={} batch_slots={} ({})",
+                            max_context, stop, batch_slots, profile.display_name
+                        );
+                        return Ok::<bool, anyhow::Error>(stop);
                     }
                 }
-            } else if trimmed.starts_with("READY") {
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(ctx) = parts.get(1).and_then(|s| s.parse::<usize>().ok()) {
-                    max_context = ctx;
-                }
-                can_stop = parts.iter().any(|&p| p == "stop");
-                info!(
-                    "v1k-engine READY: max_ctx={} can_stop={} batch_slots={} ({})",
-                    max_context, can_stop, batch_slots, profile.display_name
+            },
+        )
+        .await;
+
+        match handshake {
+            Ok(Ok(stop)) => can_stop = stop,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                bail!(
+                    "CUDA engine startup timed out after {}s waiting for READY (profile '{}')",
+                    startup_timeout_secs,
+                    profile.display_name
                 );
-                break;
             }
         }
 
@@ -190,18 +230,21 @@ impl CudaEngine {
                 last_prefix: vec![Vec::new(); batch_slots],
                 terminated: None,
             }));
-            let rt = Arc::new(BatchRuntime {
-                batch_slots,
-                stdin: stdin_arc.clone(),
-                child: Mutex::new(child),
-                state: state.clone(),
-                slot_sem: Arc::new(Semaphore::new(batch_slots)),
-                admit_lock: Mutex::new(()),
-            });
             // Dedicated stdout demultiplexer task: routes BT/BDONE concurrently to all active slots
             let prog_clone = progress.clone();
-            tokio::spawn(async move {
-                batch_reader_loop(reader, stdin_arc, state, prog_clone).await;
+            let stdin_reader = stdin_arc.clone();
+            let state_reader = state.clone();
+            let reader_handle = tokio::spawn(async move {
+                batch_reader_loop(reader, stdin_reader, state_reader, prog_clone).await;
+            });
+            let rt = Arc::new(BatchRuntime {
+                batch_slots,
+                stdin: stdin_arc,
+                child: Mutex::new(child),
+                state,
+                slot_sem: Arc::new(Semaphore::new(batch_slots)),
+                admit_lock: Mutex::new(()),
+                reader_task: Mutex::new(Some(reader_handle)),
             });
             Ok(Self {
                 max_context,
@@ -240,7 +283,13 @@ impl CudaEngine {
     ) -> Result<()> {
         match &self.mode {
             EngineMode::Solo(proc_mtx) => {
-                let mut guard = proc_mtx.lock().await;
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        return Ok(());
+                    }
+                    g = proc_mtx.lock() => g,
+                };
                 *self.active_requests.write() += 1;
                 *self.progress.write() = None;
                 let res = self
@@ -266,15 +315,18 @@ impl CudaEngine {
         sampling: &SamplingParams,
         embeddings: Option<&[PathBuf]>,
         tx: mpsc::UnboundedSender<EngineEvent>,
-        cancel_rx: oneshot::Receiver<()>,
+        mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<()> {
-        // 1. Wait for a free GPU batch slot (up to batch_slots concurrent requests!)
-        let _permit = rt
-            .slot_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .context("batch slot semaphore closed")?;
+        // 1. Wait for a free GPU batch slot (abort immediately if cancelled while queued)
+        let _permit = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                return Ok(());
+            }
+            p = rt.slot_sem.clone().acquire_owned() => {
+                p.context("batch slot semaphore closed")?
+            }
+        };
 
         *self.active_requests.write() += 1;
         struct ActiveGuard(Arc<RwLock<usize>>);
@@ -288,7 +340,13 @@ impl CudaEngine {
 
         // 2. Serialize ONLY the BGEN admission handshake; already-admitted slots keep decoding concurrently!
         let (slot_id, admit_rx, done_rx) = {
-            let _admit_guard = rt.admit_lock.lock().await;
+            let _admit_guard = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    return Ok(());
+                }
+                g = rt.admit_lock.lock() => g,
+            };
 
             // Pick best free slot (preferring warm prefix affinity, else first free)
             let fp_len = prompt_ids.len().min(64);
@@ -326,6 +384,7 @@ impl CudaEngine {
                         prompt_tokens: prompt_ids.len(),
                         prompt_ms: 0.0,
                         reused_tokens: 0,
+                        first_generated: 0,
                         first_tok_decode_ms: 0.0,
                         first_finish: "stop".to_string(),
                         admit_tx: Some(admit_tx),
@@ -363,7 +422,12 @@ impl CudaEngine {
 
             {
                 let mut sin = rt.stdin.lock().await;
-                if let Err(e) = sin.write_all(cmd.as_bytes()).await {
+                let send_res = async {
+                    sin.write_all(cmd.as_bytes()).await?;
+                    sin.flush().await
+                }
+                .await;
+                if let Err(e) = send_res {
                     let mut st = rt.state.write();
                     st.slots.remove(&slot_id);
                     if st.admitting_slot == Some(slot_id) {
@@ -371,7 +435,6 @@ impl CudaEngine {
                     }
                     return Err(e.into());
                 }
-                let _ = sin.flush().await;
             }
 
             // Spawn cancel watcher for this slot (works during both prefill and concurrent decode!)
@@ -482,9 +545,17 @@ impl CudaEngine {
                     let _ = tx.send(EngineEvent::Prefill(prog));
                 }
             } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
-                let stats = parse_done(rest, prompt_ids.len());
-                let _ = tx.send(EngineEvent::Done(stats));
-                break;
+                match parse_done(rest) {
+                    Ok(stats) => {
+                        let _ = tx.send(EngineEvent::Done(stats));
+                        break;
+                    }
+                    Err(e) => {
+                        let msg = format!("malformed DONE from engine: {}", e);
+                        let _ = tx.send(EngineEvent::Error(msg.clone()));
+                        bail!(msg);
+                    }
+                }
             } else if let Some(rest) = trimmed.strip_prefix("ERR") {
                 let msg = rest.trim().to_string();
                 let _ = tx.send(EngineEvent::Error(msg.clone()));
@@ -522,6 +593,15 @@ impl CudaEngine {
                         warn!("v1k-engine: QUIT timed out, killing child");
                         let _ = child.kill().await;
                         let _ = child.wait().await;
+                    }
+                }
+                if let Some(handle) = rt.reader_task.lock().await.take() {
+                    let abort_handle = handle.abort_handle();
+                    if tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                        .await
+                        .is_err()
+                    {
+                        abort_handle.abort();
                     }
                 }
             }
@@ -571,28 +651,40 @@ async fn batch_reader_loop(
             }
         } else if let Some(rest) = trimmed.strip_prefix("BDONE ") {
             // BDONE <slot> <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds>
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(slot) = f.first().and_then(|s| s.parse::<usize>().ok()) {
-                let produced = f.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                let finish = f.get(2).map(|s| (*s).to_string()).unwrap_or_else(|| "stop".to_string());
-                let decode_ms = f.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let drafts_accepted = f.get(4).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                let drafts_tried = f.get(5).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                let removed = state.write().slots.remove(&slot);
-                if let Some(mut sl) = removed {
-                    let stats = DoneStats {
-                        generated: produced,
-                        prompt_tokens: sl.prompt_tokens,
-                        prompt_ms: sl.prompt_ms,
-                        decode_ms: sl.first_tok_decode_ms + decode_ms,
-                        finish,
-                        drafts_accepted,
-                        drafts_tried,
-                        reused_tokens: sl.reused_tokens,
-                    };
-                    let _ = sl.tx.send(EngineEvent::Done(stats));
-                    if let Some(dtx) = sl.done_tx.take() {
-                        let _ = dtx.send(Ok(()));
+            match parse_bdone(rest) {
+                Ok((slot, produced, finish, decode_ms, drafts_accepted, drafts_tried)) => {
+                    let removed = state.write().slots.remove(&slot);
+                    if let Some(mut sl) = removed {
+                        let stats = DoneStats {
+                            generated: produced,
+                            prompt_tokens: sl.prompt_tokens,
+                            prompt_ms: sl.prompt_ms,
+                            decode_ms: sl.first_tok_decode_ms + decode_ms,
+                            finish,
+                            drafts_accepted,
+                            drafts_tried,
+                            reused_tokens: sl.reused_tokens,
+                        };
+                        let _ = sl.tx.send(EngineEvent::Done(stats));
+                        if let Some(dtx) = sl.done_tx.take() {
+                            let _ = dtx.send(Ok(()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("v1k-engine: malformed BDONE '{}': {}", rest, e);
+                    if let Some(slot) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        if let Some(mut sl) = state.write().slots.remove(&slot) {
+                            let msg = format!("malformed BDONE from engine: {}", e);
+                            let _ = sl.tx.send(EngineEvent::Error(msg.clone()));
+                            if let Some(dtx) = sl.done_tx.take() {
+                                let _ = dtx.send(Err(anyhow::anyhow!(msg)));
+                            }
+                        }
                     }
                 }
             }
@@ -618,13 +710,31 @@ async fn batch_reader_loop(
         } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
             let mut st = state.write();
             if let Some(slot) = st.admitting_slot {
-                if let Some(sl) = st.slots.get_mut(&slot) {
-                    let d = parse_done(rest, sl.prompt_tokens);
-                    sl.prompt_tokens = d.prompt_tokens;
-                    sl.prompt_ms = d.prompt_ms;
-                    sl.first_tok_decode_ms = d.decode_ms;
-                    sl.reused_tokens = d.reused_tokens;
-                    sl.first_finish = d.finish;
+                match parse_done(rest) {
+                    Ok(d) => {
+                        if let Some(sl) = st.slots.get_mut(&slot) {
+                            sl.prompt_tokens = d.prompt_tokens;
+                            sl.prompt_ms = d.prompt_ms;
+                            sl.first_generated = d.generated;
+                            sl.first_tok_decode_ms = d.decode_ms;
+                            sl.reused_tokens = d.reused_tokens;
+                            sl.first_finish = d.finish;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("v1k-engine: malformed DONE '{}' on slot {}: {}", rest, slot, e);
+                        st.admitting_slot = None;
+                        if let Some(mut sl) = st.slots.remove(&slot) {
+                            let msg = format!("malformed DONE from engine: {}", e);
+                            let _ = sl.tx.send(EngineEvent::Error(msg.clone()));
+                            if let Some(atx) = sl.admit_tx.take() {
+                                let _ = atx.send(Err(anyhow::anyhow!(msg.clone())));
+                            }
+                            if let Some(dtx) = sl.done_tx.take() {
+                                let _ = dtx.send(Err(anyhow::anyhow!(msg)));
+                            }
+                        }
+                    }
                 }
             }
         } else if let Some(rest) = trimmed.strip_prefix("BADM ") {
@@ -646,7 +756,7 @@ async fn batch_reader_loop(
                 } else {
                     if let Some(mut sl) = st.slots.remove(&slot) {
                         let stats = DoneStats {
-                            generated: if sl.first_finish == "cancel" { 0 } else { 1 },
+                            generated: sl.first_generated,
                             prompt_tokens: sl.prompt_tokens,
                             prompt_ms: sl.prompt_ms,
                             decode_ms: sl.first_tok_decode_ms,
@@ -701,13 +811,13 @@ fn fail_all_slots(state: &Arc<RwLock<BatchState>>, msg: String) {
     }
 }
 
-fn parse_pp(rest: &str, default_total: usize) -> Option<PrefillProgress> {
+fn parse_pp(rest: &str, _default_total: usize) -> Option<PrefillProgress> {
     let f: Vec<&str> = rest.split_whitespace().collect();
     if f.len() < 2 {
         return None;
     }
-    let done = f[0].parse::<usize>().unwrap_or(0);
-    let total = f[1].parse::<usize>().unwrap_or(default_total);
+    let done = f[0].parse::<usize>().ok()?;
+    let total = f[1].parse::<usize>().ok()?;
     let elapsed_ms = f.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
     let tok_s = f
         .get(3)
@@ -727,21 +837,35 @@ fn parse_pp(rest: &str, default_total: usize) -> Option<PrefillProgress> {
     })
 }
 
-fn parse_done(rest: &str, default_prompt: usize) -> DoneStats {
+fn parse_done(rest: &str) -> Result<DoneStats> {
     let f: Vec<&str> = rest.split_whitespace().collect();
-    DoneStats {
-        generated: f.first().and_then(|s| s.parse().ok()).unwrap_or(0),
-        prompt_tokens: f.get(1).and_then(|s| s.parse().ok()).unwrap_or(default_prompt),
-        prompt_ms: f.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        decode_ms: f.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        finish: f
-            .get(4)
-            .map(|s| (*s).to_string())
-            .unwrap_or_else(|| "stop".to_string()),
-        drafts_accepted: f.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
-        drafts_tried: f.get(6).and_then(|s| s.parse().ok()).unwrap_or(0),
-        reused_tokens: f.get(7).and_then(|s| s.parse().ok()).unwrap_or(0),
+    if f.len() < 5 {
+        bail!("expected at least 5 fields in DONE, got {}", f.len());
     }
+    Ok(DoneStats {
+        generated: f[0].parse().context("invalid DONE generated count")?,
+        prompt_tokens: f[1].parse().context("invalid DONE prompt_tokens")?,
+        prompt_ms: f[2].parse().context("invalid DONE prompt_ms")?,
+        decode_ms: f[3].parse().context("invalid DONE decode_ms")?,
+        finish: f[4].to_string(),
+        drafts_accepted: f.get(5).map(|s| s.parse()).transpose().context("invalid DONE drafts_accepted")?.unwrap_or(0),
+        drafts_tried: f.get(6).map(|s| s.parse()).transpose().context("invalid DONE drafts_tried")?.unwrap_or(0),
+        reused_tokens: f.get(7).map(|s| s.parse()).transpose().context("invalid DONE reused_tokens")?.unwrap_or(0),
+    })
+}
+
+fn parse_bdone(rest: &str) -> Result<(usize, usize, String, f64, usize, usize)> {
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    if f.len() < 4 {
+        bail!("expected at least 4 fields in BDONE, got {}", f.len());
+    }
+    let slot: usize = f[0].parse().context("invalid BDONE slot")?;
+    let produced: usize = f[1].parse().context("invalid BDONE produced")?;
+    let finish = f[2].to_string();
+    let decode_ms: f64 = f[3].parse().context("invalid BDONE decode_ms")?;
+    let drafts_accepted: usize = f.get(4).map(|s| s.parse()).transpose().context("invalid BDONE drafts_accepted")?.unwrap_or(0);
+    let drafts_tried: usize = f.get(5).map(|s| s.parse()).transpose().context("invalid BDONE drafts_tried")?.unwrap_or(0);
+    Ok((slot, produced, finish, decode_ms, drafts_accepted, drafts_tried))
 }
 
 
