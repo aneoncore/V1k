@@ -31,8 +31,31 @@
 | **1x V100-16GB** (Hard Clamp) | **V1k `v0.1.0`** (Hybrid AVX2 + VRAM-KV) | **45.99s** / 27.6 tok/s | **939 ms** / 31.3 tok/s | **32.5 tok/s** (43.12s) | **106.02s** / 26.0 tok/s | **1,281 ms** / 28.8 tok/s | 26.2 tok/s (26.71s) |
 | **1x V100-16GB** (Hard Clamp) | Strata `0.1.84` (Hybrid + Packed) | 49.62s / **33.3 tok/s** | 1,191 ms / **33.9 tok/s** | 30.5 tok/s (45.93s) | 107.05s / **30.2 tok/s** | 2,176 ms / **31.3 tok/s** | **29.7 tok/s** (23.55s) |
 
-## Honest Takeaways
+## Honest Takeaways (Qwen3.8-Flash-Next)
 - **3x V100-32GB:** V1k wins on 64k cold prefill (`18.72s` vs `19.95s`), 128k warm decode (`157.4` vs `77.2 tok/s`, **2.04x**), 128k warm TTFT (`646` vs `2,162 ms`, **3.35x**), 64k C=4 (`163.5` vs `99.1`, **1.65x**), and 128k C=2 (`98.2` vs `63.9`, **1.54x**), directly from standard GGUF with no disk pack.
 - **2x V100-32GB:** V1k leads by **1.64x** on 128k warm decode (`116.0` vs `70.7 tok/s`) and **1.40x-1.50x** on multi-agent concurrency.
 - **1x V100-32GB:** V1k beats Strata by **1.72x** on both 64k C=4 (`77.4` vs `45.1`) and 128k C=2 (`69.1` vs `40.2`), **2.61x** on 128k warm TTFT (`910` vs `2,375 ms`), and wins cold decode (`57.6` vs `49.2 tok/s`).
 - **1x V100-16GB:** Running directly from standard GGUF with zero disk packs, V1k's hybrid AVX2 multi-token CPU+GPU MoE engine (`cpu_moe.hpp` with 2-row fused `Q5_1`, 2-block unrolled `Q8_0`, multi-token `Q4_K`, and `15%` PCIe UVA miss splitting) + full VRAM INT8 KV cache + `2048x8` coalesced sub-batch staging beats Strata `0.1.84` on every TTFT tier (`64k Cold` `45.99s` vs `49.62s`, `64k Warm` `939` vs `1,191 ms`, `128k Cold` `106.02s` vs `107.05s`, `128k Warm` `1,281` vs `2,176 ms` / **1.70x faster**), wins `64k Cold` end-to-end wall time (`64.08s` vs `64.63s`), and beats Strata on `64k C=4` concurrency (`32.5` vs `30.5 wall tok/s`). Solo decode (`31.3` / `28.8 tok/s`, peaking at `33.0` / `31.7 tok/s` with `1024x16`) sits right alongside Strata's repacked experts while fitting 331k KV positions strictly inside `16,384 MiB` VRAM.
+
+---
+
+## Qwen4-35B-A3B (`GSQ-RCO-IQ3_S`) 4-Tier Matrix: V1k `v0.1.1` vs. Strata `0.1.89`
+
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (stock 2-part GGUF with in-GGUF `blk.40` MTP draft layer and BF16 PLE table; mixed `IQ3_S` / `IQ3_XXS` / `IQ2_S` / `IQ2_XXS` / `IQ2_XS` / `IQ1_M` / `Q4_K` experts).
+- **Upstream `sfnx` note:** Upstream `sfnx` (`moe_types.hpp`) refuses `IQ3_S` / `IQ2_*` / `IQ1_M` routed experts (only accepts `Q4_K`, `Q5_K`, `Q5_1`, `Q6_K`, `Q8_0`) and cannot load this quant. V1k adds native Volta Tensor Core (`HMMA.884`) dequantizers for `IQ2_XXS`, `IQ2_XS`, and `IQ1_M` alongside `IQ3_S`/`IQ3_XXS`/`IQ2_S` so all 40 layers run on Tensor Cores directly from the stock GGUF with zero packing.
+- **Strata note:** Tested with Strata `v0.2.38` (`strata-q4-lite 0.1.89`, split + packed GGUF, `--ple-io ram`, `--kv int8`, `--spec 4`, `--parallel 4`).
+
+| Hardware Tier | Engine | VRAM Used | 64k Cold (TTFT / dec) | 64k Warm (TTFT / dec) | **64k C=4** (Wall) | 128k Cold (TTFT / dec) | **128k Warm** (TTFT / dec) | **128k C=2** (Wall) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **3x V100-32GB** | **V1k `v0.1.1`** (TP, MTP K=6) | `12.2 / 11.2 / 11.2 GiB` | 11.53s / **197.7 tok/s** | **353 ms** / **186.7 tok/s** | **223.0 tok/s** (6.28s) | 26.62s / **166.4 tok/s** | **515 ms** / **203.7 tok/s** | **167.3 tok/s** (4.19s) |
+| **3x V100-32GB** | Strata `0.1.89` (PP, Packed) | `10.9 / 12.1 / 14.0 GiB` | **8.97s** / 103.5 tok/s | 2,955 ms / 109.7 tok/s | 79.9 tok/s (17.53s) | **20.09s** / 101.8 tok/s | 2,745 ms / 111.8 tok/s | 71.5 tok/s (9.79s) |
+| **2x V100-32GB** | **V1k `v0.1.1`** (TP, MTP K=6) | `15.4 / 15.4 GiB` | 12.62s / **173.0 tok/s** | **364 ms** / **204.4 tok/s** | **229.1 tok/s** (6.11s) | 29.39s / **167.6 tok/s** | **539 ms** / **164.2 tok/s** | **156.2 tok/s** (4.48s) |
+| **2x V100-32GB** | Strata `0.1.89` (PP, Packed) | `17.0 / 17.9 GiB` | **11.61s** / 104.1 tok/s | 3,308 ms / 111.8 tok/s | 73.3 tok/s (19.10s) | **26.59s** / 104.0 tok/s | 2,781 ms / 112.4 tok/s | 69.4 tok/s (10.08s) |
+| **1x V100-32GB** | **V1k `v0.1.1`** (All-VRAM, MTP) | `27.1 GiB` | **18.91s** / **146.3 tok/s** | **389 ms** / **139.7 tok/s** | **185.3 tok/s** (7.56s) | **44.72s** / **128.5 tok/s** | **595 ms** / **139.2 tok/s** | **130.2 tok/s** (5.38s) |
+| **1x V100-32GB** | Strata `0.1.89` (Packed) | `30.8 GiB` | 21.75s / 103.6 tok/s | 4,879 ms / 111.6 tok/s | 45.6 tok/s (30.68s) | 51.58s / 103.4 tok/s | 3,277 ms / 112.1 tok/s | 53.3 tok/s (13.12s) |
+| **1x V100-16GB** | **V1k `v0.1.1`** (`EXPERT_RAM=4G`) | `16.0 GiB` | **20.74s** / **126.3 tok/s** | **497 ms** / **123.5 tok/s** | **107.0 tok/s** (13.08s) | **49.79s** / **104.8 tok/s** | **821 ms** / **108.0 tok/s** | **77.3 tok/s** (9.05s) |
+| **1x V100-16GB** | Strata `0.1.89` (Packed) | `15.5 GiB` | 22.68s / 86.7 tok/s | 4,927 ms / 96.4 tok/s | 42.8 tok/s (32.74s) | 54.01s / 83.3 tok/s | 3,541 ms / 91.5 tok/s | 46.2 tok/s (15.14s) |
+
+## Honest Takeaways (Qwen4-35B-A3B)
+- **1x V100-32GB & 1x V100-16GB:** V1k sweeps **100% of metrics** over Strata `0.1.89` on both single-card tiers (cold prefill, warm TTFT, solo decode, and concurrency) while using 3.7 GiB less VRAM on 1x32GB (`27.1` vs `30.8 GiB`). On 1x32GB, V1k hits **185.3 vs 45.6 wall tok/s** (**4.06x**) at 64k C=4 and **389 ms vs 4,879 ms** (**12.5x**) warm TTFT. On 1x16GB, V1k hits **126.3 vs 86.7 tok/s** decode and **107.0 vs 42.8 wall tok/s** (**2.50x**) at 64k C=4.
+- **2x & 3x V100-32GB:** Strata's pipeline split avoids inter-GPU AllReduce during cold prefill (`8.97s` vs `11.53s` on 3x32GB 64k Cold), but caps decode to single-GPU bandwidth (`~104-112 tok/s`). V1k's Tensor Parallelism + in-GGUF `blk.40` MTP drafting hits **197.7-203.7 tok/s** solo decode (**1.8x-1.9x faster**), **353-515 ms** warm TTFT (**5.3x-8.4x faster**), and **223.0-229.1 wall tok/s** at 64k C=4 (**2.79x-3.13x faster**).

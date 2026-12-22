@@ -428,6 +428,11 @@ const Tensor& Stager::t(int group, const std::string& name) {
     return it->second;
 }
 
+bool Stager::has(int group, const std::string& name) const {
+    const G& gr = groups_.at((size_t) group);
+    return gr.t.find(name) != gr.t.end();
+}
+
 void Stager::done(int group) {
     G& gr = groups_.at((size_t) group);
     {

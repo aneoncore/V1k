@@ -72,3 +72,37 @@ LD_LIBRARY_PATH = "/usr/local/cuda/lib64:/path/to/v1k/lib"
 temperature = 0.6
 top_p = 0.95
 presence_penalty = 1.0
+
+# Example 3: Qwen4-35B-A3B GSQ-RCO-IQ3_S (3x V100-32GB, stock GGUF + in-GGUF blk.40 MTP)
+[profiles.q4-35b-3x32]
+display_name = "Qwen4-35B-A3B GSQ-RCO-IQ3_S (3x V100-32GB)"
+aliases = ["q4-35b", "35b"]
+backend = "sfnx"
+engine_exe = "/path/to/v1k/cuda/bin/v1k-cuda-35b-3g"
+engine_cwd = "/path/to/v1k"
+tokenizer_dir = "/path/to/v1k/data/tokenizer-35b"
+tokenizer_kind = "qwen_bpe"
+max_context = 262144
+batch_slots = 4
+gpus = [0, 1, 2]
+args = [
+    "--native", "/path/to/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+    "--mtp", "nextn",
+    "--draft-vocab", "/path/to/v1k/data/draft_vocab_en.bin",
+    "--max-context", "262144",
+    "--spec", "6",
+    "--lookup", "15",
+    "--conversation-cache-mib", "16384",
+    "--batch", "4",
+]
+[profiles.q4-35b-3x32.env]
+V1K_EXPERT_RAM_GIB = "0"
+V1K_NGRAM = "ram"
+V1K_PF_ROWS = "4096"
+V1K_ARENA_RESERVE_MIB = "384"
+LD_LIBRARY_PATH = "/usr/local/cuda/lib64:/path/to/v1k/lib"
+
+[profiles.q4-35b-3x32.sampling]
+temperature = 0.6
+top_p = 0.95
+presence_penalty = 1.0

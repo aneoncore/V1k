@@ -1,6 +1,7 @@
 # V1k CUDA backend build (Volta V100, sm_70)
 #   make              build bin/v1k-cuda and bin/v1k-vision (builds llama.cpp libs first if missing)
 #   make V1K_GPUS=1   build for a specific GPU count: 1, 2, 3 (default), 4, 6, or 8
+#   make V1K_MODEL=35b build for Qwen4-35B-A3B (default: fnx for Qwen3.8-Flash-Next)
 #   make test-bin     build unit/probe test binaries
 #   make trace        build CUPTI kernel tracer (tools/trace/libcupti_trace.so)
 #   make clean        remove build/ and bin/
@@ -31,6 +32,11 @@ override V1K_GPUS := $(strip $(V1K_GPUS))
 $(if $(word 2,$(V1K_GPUS)),$(error V1K_GPUS: expected a single value, got '$(V1K_GPUS)'))
 $(if $(filter 1 2 3 4 6 8,$(V1K_GPUS)),,$(error V1K_GPUS: must be 1, 2, 3, 4, 6, or 8; got '$(V1K_GPUS)'))
 
+V1K_MODEL ?= fnx
+override V1K_MODEL := $(strip $(V1K_MODEL))
+$(if $(filter fnx 35b,$(V1K_MODEL)),,$(error V1K_MODEL: must be fnx or 35b; got '$(V1K_MODEL)'))
+FNX_35B := $(if $(filter 35b,$(V1K_MODEL)),1,0)
+
 LLAMA ?= $(abspath $(CURDIR)/../third_party/llama.cpp)
 GG    := $(LLAMA)/ggml
 LOCAL_LIB := $(abspath $(CURDIR)/../lib)
@@ -39,6 +45,8 @@ NVFLAGS := -DFNX_DIR='"$(abspath $(CURDIR)/..)"' \
            -DFNX_NCARD=$(V1K_GPUS) \
            -DFNX_ARCH=$(ARCH) \
            -DFNX_27B=0 \
+           -DFNX_35B=$(FNX_35B) \
+           -DFNX_Q4_35B=$(FNX_35B) \
            -O3 --use_fast_math -std=c++17 \
            -arch=sm_$(ARCH) -ccbin $(HOST_CXX) \
            -Xcompiler -march=native \
@@ -46,10 +54,11 @@ NVFLAGS := -DFNX_DIR='"$(abspath $(CURDIR)/..)"' \
            -I$(GG)/src/ggml-cuda -I$(GG)/src -I$(GG)/include \
            --expt-relaxed-constexpr
 
-# Stamps force a clean rebuild whenever V1K_GPUS, ARCH, or the nvcc toolchain changes.
+# Stamps force a clean rebuild whenever V1K_GPUS, V1K_MODEL, ARCH, or the nvcc toolchain changes.
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
 $(shell mkdir -p build)
 $(call stamp,build/gpus,$(V1K_GPUS))
+$(call stamp,build/model,$(V1K_MODEL))
 $(call stamp,build/arch,$(ARCH))
 
 NVCC_VERSION := $(shell "$(NVCC)" --version 2>/dev/null | tail -1)
@@ -58,7 +67,7 @@ $(if $(NVCC_VERSION),,$(if $(wildcard $(NVCC)),$(warning nvcc at $(NVCC) gave no
     $(warning no nvcc at $(NVCC) (CUDA=$(CUDA)): only CPU tests can build)))
 $(call stamp,build/cuda,$(NVCC_ID))
 
-STAMPS := build/gpus build/arch build/cuda
+STAMPS := build/gpus build/model build/arch build/cuda
 
 build: bin/v1k-cuda bin/v1k-vision
 

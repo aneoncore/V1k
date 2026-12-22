@@ -48,6 +48,8 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
+// y[t][r] = W[r] . x[t] (bf16 weights [rows][n], f32 x)
+void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st);
 
 // the hyper-connection read (build_hc_mix) with the previous half's write folded in when bo_prev is not null:
 // R' = R + bo_prev * 2 sigmoid(inj_prev / HC); R <- R'; mixed = mean_c xn_c * sigmoid(up . silu(down . xn / HC));
@@ -71,7 +73,7 @@ struct HcRing {
     int call = 0;
 };
 void hc_read(float* R, const float* bo_prev, const float* inj_prev, const float* w_norm, const Q8S& w_down,
-             const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err,
+             const Q8S& w_up, const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, float* scratch, unsigned* err,
              int T, void* st, void* q8 = nullptr, const HcRing* ring = nullptr);
 // sets the barrier counter in an hc scratch so that it wraps after barriers_left more barriers (2 per read): a test
 // of the wrap (FNX_HC_BAR_WRAP)
@@ -367,6 +369,8 @@ void hc_write(float* R, const float* bo, const float* inj, int T, void* st);
 
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w for rows of n
 void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, float eps, void* st);
+// each of T rows' HC streams (N wide) normalized on its own, stream c by w's row c ([HC][N])
+void rms_norm_streams(const float* x, const float* w, float* y, int T, float eps, void* st);
 // the draft layer's input: R[t][c] = h[t][c] + e[t] for each of the HC streams (h rows of D, e rows of N)
 void add_streams(const float* h, const float* e, float* R, int T, void* st);
 

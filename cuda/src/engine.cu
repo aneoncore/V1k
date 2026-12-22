@@ -920,6 +920,15 @@ void Engine::ple_dequant(int p0, int T, const std::function<int(int)>& tok_at_ce
         for (int h = 0; h < PLE_HEADS; ++h) {
             const size_t i = (size_t) t * PLE_HEADS + h;
             const uint8_t* src = ram ? m_.ple_rows->ram_row(rows[i]) : &raw[i * prb];
+            if (pt.type == T_BF16) {
+                float* dst = &ple[(size_t) t * N + h * PLE_DIM];
+                const uint16_t* bp = reinterpret_cast<const uint16_t*>(src);
+                for (int j = 0; j < PLE_DIM; ++j) {
+                    const uint32_t u = (uint32_t) bp[j] << 16;
+                    std::memcpy(&dst[j], &u, 4);
+                }
+                continue;
+            }
             for (int b = 0; b < PLE_DIM / 32; ++b) {
                 float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
                 uint16_t dh;
@@ -969,6 +978,18 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
+void Engine::ple_dense(const CardW& w, CardBuf& b, int T) {
+    if (w.ple_key.type != w.ple_value.type) throw std::runtime_error("ple: the key and value projections differ in type");
+    if (w.ple_key.type == T_BF16) {
+        gemv_bf16((const uint16_t*) w.ple_key.p, b.ple_emb, b.ple_key, w.ple_key.n_out, w.ple_key.n_in, T, b.st);
+        gemv_bf16((const uint16_t*) w.ple_value.p, b.ple_emb, b.ple_val, w.ple_value.n_out, w.ple_value.n_in, T, b.st);
+        return;
+    }
+    quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
+    dense(w.ple_key, b.xq, b.ple_key, b, T);
+    dense(w.ple_value, b.xq, b.ple_val, b, T);
+}
+
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
@@ -1011,7 +1032,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool has_sh_lora = la_on && loop_adapter().has_sh_lora(pass, lyr);
     const bool has_sh_down = la_on && loop_adapter().has_lora(pass, lyr, LoopTarget::kShDown);
     const bool has_gate_lora = la_on && loop_adapter().has_lora(pass, lyr, LoopTarget::kMoeGate);
-    hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq, in_ring);
+    hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], L.hc_inj_q8[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq, in_ring);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     const bool sh_in = !has_sh_lora && L.gu_e.type == T_Q4_K && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
@@ -1207,9 +1228,7 @@ void Engine::enqueue(int T, bool dumps) {
                 }
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
-                quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                ple_dense(w, b, T);
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D, b.ctl);
             }
@@ -1225,7 +1244,7 @@ void Engine::enqueue(int T, bool dumps) {
                 dhr.r = &b.ring; dhr.m = &dm; dhr.tag = (const unsigned*) (b.ctl + 1); dhr.call = deferred_ffn_call;
                 dhr_p = &dhr;
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
@@ -1314,7 +1333,7 @@ void Engine::enqueue(int T, bool dumps) {
             dhr.r = &b.ring; dhr.m = &dm; dhr.tag = (const unsigned*) (b.ctl + 1); dhr.call = deferred_ffn_call;
             dhr_p = &dhr;
         }
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
+        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1353,9 +1372,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             if (l == PLE_LAYER && pass == 0) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
-                quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                ple_dense(w, b, T);
                 for (int r = 0; r < T; ++r)
                     ple_post(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N, w.ple_norm_key, w.ple_norm_query,
                              w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
@@ -1373,7 +1390,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 dhr.r = &b.ring; dhr.m = &dm; dhr.tag = (const unsigned*) (b.ctl + 1); dhr.call = deferred_ffn_call;
                 dhr_p = &dhr;
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
@@ -1479,7 +1496,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             dhr.r = &b.ring; dhr.m = &dm; dhr.tag = (const unsigned*) (b.ctl + 1); dhr.call = deferred_ffn_call;
             dhr_p = &dhr;
         }
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
+        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1519,9 +1536,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             if (l == PLE_LAYER && pass == 0) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
-                quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                ple_dense(w, b, T);
                 for (int i = 0; i < nl; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     ple_post(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv,
@@ -1541,7 +1556,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 dhr.r = &b.ring; dhr.m = &dm; dhr.tag = (const unsigned*) (b.ctl + 1); dhr.call = deferred_ffn_call;
                 dhr_p = &dhr;
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
@@ -1651,7 +1666,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             dhr.r = &b.ring; dhr.m = &dm; dhr.tag = (const unsigned*) (b.ctl + 1); dhr.call = deferred_ffn_call;
             dhr_p = &dhr;
         }
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
+        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, dhr_p);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1725,13 +1740,17 @@ void Engine::mtp_enqueue(int T) {
         rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
         quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
         dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
+#if FNX_35B
+        rms_norm_streams(b.mtp_src, mc.norm_hid, b.mtp_hn, T, eps, b.st);
+#else
         rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
+#endif
         quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
         for (int r0 = 0; r0 < HC * T; r0 += MAXT)   // every stream of every row through fc_hidden
             q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N,
                      std::min(MAXT, HC * T - r0), b.st);
         add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
-        hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
+        hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
                 b.st, b.xq);
         attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128);
         static const bool env_mtp_fuse = [] {
@@ -1763,7 +1782,7 @@ void Engine::mtp_enqueue(int T) {
         const bool mtp_fuse = (NCARD == 3 && env_mtp_fuse && T <= MAXT && !b.ring.f32 && b.ring.flags);
         RingMoe dm{b.part, b.topw, b.logits};
         HcRing dhr{&b.ring, &dm, (const unsigned*) (b.mtp_ctl + 1), 1};
-        hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, mtp_fuse ? &dhr : nullptr);
+        hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, mtp_fuse ? &dhr : nullptr);
         dense(mc.head, b.xq, b.mtp_logits, b, T);
         penalize_row(b.mtp_logits + (size_t) (T - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
         argmax(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);

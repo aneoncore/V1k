@@ -476,6 +476,149 @@ template <> struct MmTile<GGML_TYPE_IQ2_S> {
     }
 };
 
+template <> struct MmTile<GGML_TYPE_IQ2_XXS> {
+    uint16_t d;
+    uint32_t aux0, aux1;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const int ib = (k0 % 256) / 32 + u;
+            const block_iq2_xxs* bx = reinterpret_cast<const block_iq2_xxs*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * sizeof(block_iq2_xxs));
+            d = *reinterpret_cast<const uint16_t*>(&bx->d);
+            const uint16_t* q = bx->qs + 4 * ib;
+            aux0 = (uint32_t) q[0] | ((uint32_t) q[1] << 16);
+            aux1 = (uint32_t) q[2] | ((uint32_t) q[3] << 16);
+        }
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        __half2 y[16];
+        if (live) {
+            const float df = __half2float(__ushort_as_half(d)) * (0.5f + (aux1 >> 28)) * 0.25f;
+#pragma unroll
+            for (int il = 0; il < 4; ++il) {
+                const uint64_t g = iq2xxs_grid[(aux0 >> (8 * il)) & 0xffu];
+                const uint8_t* b = reinterpret_cast<const uint8_t*>(&g);
+                const uint8_t s = ksigns_iq2xs[(aux1 >> (7 * il)) & 127u];
+                y[4 * il + 0] = __floats2half2_rn(df * b[0] * (s & 1 ? -1.f : 1.f), df * b[1] * (s & 2 ? -1.f : 1.f));
+                y[4 * il + 1] = __floats2half2_rn(df * b[2] * (s & 4 ? -1.f : 1.f), df * b[3] * (s & 8 ? -1.f : 1.f));
+                y[4 * il + 2] = __floats2half2_rn(df * b[4] * (s & 16 ? -1.f : 1.f), df * b[5] * (s & 32 ? -1.f : 1.f));
+                y[4 * il + 3] = __floats2half2_rn(df * b[6] * (s & 64 ? -1.f : 1.f), df * b[7] * (s & 128 ? -1.f : 1.f));
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 16; ++l) y[l] = __float2half2_rn(0.f);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, y);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, y + 8);
+    }
+};
+
+template <> struct MmTile<GGML_TYPE_IQ2_XS> {
+    uint16_t d, q2[4];
+    uint8_t sc;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const int ib = (k0 % 256) / 32 + u;
+            const block_iq2_xs* bx = reinterpret_cast<const block_iq2_xs*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * sizeof(block_iq2_xs));
+            d = *reinterpret_cast<const uint16_t*>(&bx->d);
+            sc = bx->scales[ib];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) q2[l] = bx->qs[4 * ib + l];
+        }
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        __half2 y[16];
+        if (live) {
+            const float d0 = __half2float(__ushort_as_half(d)) * 0.25f;
+            const float df0 = d0 * (0.5f + (sc & 0xf));
+            const float df1 = d0 * (0.5f + (sc >> 4));
+#pragma unroll
+            for (int il = 0; il < 4; ++il) {
+                const float df = il < 2 ? df0 : df1;
+                const uint64_t g = iq2xs_grid[q2[il] & 511u];
+                const uint8_t* b = reinterpret_cast<const uint8_t*>(&g);
+                const uint8_t s = ksigns_iq2xs[q2[il] >> 9];
+                y[4 * il + 0] = __floats2half2_rn(df * b[0] * (s & 1 ? -1.f : 1.f), df * b[1] * (s & 2 ? -1.f : 1.f));
+                y[4 * il + 1] = __floats2half2_rn(df * b[2] * (s & 4 ? -1.f : 1.f), df * b[3] * (s & 8 ? -1.f : 1.f));
+                y[4 * il + 2] = __floats2half2_rn(df * b[4] * (s & 16 ? -1.f : 1.f), df * b[5] * (s & 32 ? -1.f : 1.f));
+                y[4 * il + 3] = __floats2half2_rn(df * b[6] * (s & 64 ? -1.f : 1.f), df * b[7] * (s & 128 ? -1.f : 1.f));
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 16; ++l) y[l] = __float2half2_rn(0.f);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, y);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, y + 8);
+    }
+};
+
+template <> struct MmTile<GGML_TYPE_IQ1_M> {
+    uint16_t d_u16, sc_ib;
+    uint8_t qs[4], qh[2];
+    int ib_odd;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const int ib = (k0 % 256) / 32 + u;
+            ib_odd = ib & 1;
+            const block_iq1_m* bx = reinterpret_cast<const block_iq1_m*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * sizeof(block_iq1_m));
+            const uint16_t* sc = reinterpret_cast<const uint16_t*>(bx->scales);
+            d_u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) | ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u);
+            sc_ib = sc[ib / 2];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) qs[l] = bx->qs[4 * ib + l];
+            qh[0] = bx->qh[2 * ib + 0];
+            qh[1] = bx->qh[2 * ib + 1];
+        }
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        __half2 y[16];
+        if (live) {
+            const float d0 = __half2float(__ushort_as_half(d_u16));
+            const int sh = 6 * ib_odd;
+            const float df0 = d0 * (2 * ((sc_ib >> (sh + 0)) & 0x7) + 1);
+            const float df1 = d0 * (2 * ((sc_ib >> (sh + 3)) & 0x7) + 1);
+#pragma unroll
+            for (int il = 0; il < 4; ++il) {
+                const float df = il < 2 ? df0 : df1;
+                const uint8_t qhb = qh[il / 2];
+                const int qsh = 4 * (il & 1);
+                const float delta = (qhb & (0x08u << qsh)) ? (-1.f - IQ1M_DELTA) : (-1.f + IQ1M_DELTA);
+                uint32_t g32[2];
+                g32[0] = iq1s_grid_gpu[qs[il] | (((uint32_t) (qhb >> qsh) & 7u) << 8)];
+                g32[1] = (g32[0] >> 4) & 0x0f0f0f0fu;
+                g32[0] &= 0x0f0f0f0fu;
+                const int8_t* q = reinterpret_cast<const int8_t*>(g32);
+                y[4 * il + 0] = __floats2half2_rn(df * (q[0] + delta), df * (q[1] + delta));
+                y[4 * il + 1] = __floats2half2_rn(df * (q[2] + delta), df * (q[3] + delta));
+                y[4 * il + 2] = __floats2half2_rn(df * (q[4] + delta), df * (q[5] + delta));
+                y[4 * il + 3] = __floats2half2_rn(df * (q[6] + delta), df * (q[7] + delta));
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 16; ++l) y[l] = __float2half2_rn(0.f);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, y);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, y + 8);
+    }
+};
+
 // the job's activation rows for one k-step: rows past n (up to the token tiles' 16 * nt) are zeros. A thread's rows and
 // columns are the same at every step (element e = threadIdx.x + i * MM_THREADS is row e / MM_V8, 8 columns e % MM_V8)
 constexpr int MM_V8 = MM_KC / 8;

@@ -23,8 +23,10 @@ Every benchmark number in this repo was measured on my own box, with nothing hid
 
 ## Model Support (Read This First)
 
-- **Primary Supported Model:** **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`, `IQ3_S`, etc.). This is the model V1k is actually built, profiled, and tuned around.
-- **Not Optimized / Not Officially Supported:** In theory, **Qwen 35B-A3B** and **Mistral 5 Nano** can load and run, but they are **not** fully optimized at this time. Theoretically, I would like to make this work on any MoE model in the sub ~200B parameter range.
+- **Primary Supported Models:**
+  - **Qwen3.8-Flash-Next** (`V1K_MODEL=fnx`, `UD-Q4_K_XL`, `IQ3_S`, etc.)
+  - **Qwen4-35B-A3B** (`V1K_MODEL=35b`, `GSQ-RCO-IQ3_S`, `Q4_K`, `Q8_0`, etc., with native in-GGUF `blk.40` MTP drafting and Volta Tensor Core `IQ3_S`/`IQ2_XXS`/`IQ2_XS`/`IQ1_M` prefill)
+- **Not Optimized / Not Officially Supported:** **Mistral 5 Nano** is not tuned or officially supported at this time. Theoretically, I would like to make this work on any MoE model in the sub ~200B parameter range.
 
 ---
 
@@ -38,6 +40,15 @@ I tried to base benchmarks in reality, not high scores, with contexts frequently
 | **2x V100-32GB** (64 GiB) | 26.77s / 99.4 tok/s | 504 ms / 122.4 tok/s | 132.7 wall tok/s (10.52s) | 58.83s / 89.0 tok/s | 836 ms / 116.0 tok/s | 87.0 wall tok/s (8.00s) |
 | **1x V100-32GB** (NVMe) | 56.94s / 54.3 tok/s | 749 ms / 59.1 tok/s | 77.4 wall tok/s (18.09s) | 99.89s / 57.6 tok/s | 910 ms / 58.8 tok/s | 69.1 wall tok/s (10.13s) |
 | **1x V100-16GB** (Hybrid AVX2 + NVMe) | **45.99s** / 27.6 tok/s | **939 ms** / 31.3 tok/s | **32.5 wall tok/s** (43.12s) | **106.02s** / 26.0 tok/s | **1,281 ms** / 28.8 tok/s | 26.2 wall tok/s (26.71s) |
+
+### Qwen4-35B-A3B (`GSQ-RCO-IQ3_S`, Native Stock GGUF + `blk.40` MTP)
+
+| Hardware Tier | 64k Cold (TTFT / dec) | 64k Warm (TTFT / dec) | **64k C=4** (4 Concurrent) | 128k Cold (TTFT / dec) | **128k Warm** (TTFT / dec) | **128k C=2** (2 Concurrent) |
+|---|---:|---:|---:|---:|---:|---:|
+| **3x V100-32GB** (12.2 GiB/card) | 11.53s / **197.7 tok/s** | **353 ms** / **186.7 tok/s** | **223.0 wall tok/s** (6.28s) | 26.62s / **166.4 tok/s** | **515 ms** / **203.7 tok/s** | **167.3 wall tok/s** (4.19s) |
+| **2x V100-32GB** (15.4 GiB/card) | 12.62s / **173.0 tok/s** | **364 ms** / **204.4 tok/s** | **229.1 wall tok/s** (6.11s) | 29.39s / **167.6 tok/s** | **539 ms** / **164.2 tok/s** | **156.2 wall tok/s** (4.48s) |
+| **1x V100-32GB** (27.1 GiB) | **18.91s** / **146.3 tok/s** | **389 ms** / **139.7 tok/s** | **185.3 wall tok/s** (7.56s) | **44.72s** / **128.5 tok/s** | **595 ms** / **139.2 tok/s** | **130.2 wall tok/s** (5.38s) |
+| **1x V100-16GB** (`EXPERT_RAM=4G`) | **20.74s** / **126.3 tok/s** | **497 ms** / **123.5 tok/s** | **107.0 wall tok/s** (13.08s) | **49.79s** / **104.8 tok/s** | **821 ms** / **108.0 tok/s** | **77.3 wall tok/s** (9.05s) |
 
 ---
 
@@ -75,10 +86,10 @@ V1k does **not** run `llama.cpp` or `llama-server` for inference, scheduling, or
 # 1. Build the Rust server & CLI
 cargo build --release --bin v1k
 
-# 2. Build the Volta (sm_70) CUDA engine for your card count (1, 2, 3, 4, 6, or 8)
-make -C cuda -j$(nproc) V1K_GPUS=3 bin/v1k-cuda   # 3x V100
-make -C cuda -j$(nproc) V1K_GPUS=2 bin/v1k-cuda   # 2x V100
-make -C cuda -j$(nproc) V1K_GPUS=1 bin/v1k-cuda   # 1x V100 (32GB or 16GB)
+# 2. Build the Volta (sm_70) CUDA engine for your model (`fnx` or `35b`) and card count (1, 2, 3, 4, 6, or 8)
+make -C cuda -j$(nproc) V1K_MODEL=fnx V1K_GPUS=3 bin/v1k-cuda   # Flash-Next, 3x V100
+make -C cuda -j$(nproc) V1K_MODEL=35b V1K_GPUS=3 bin/v1k-cuda   # Qwen4-35B-A3B, 3x V100
+make -C cuda -j$(nproc) V1K_MODEL=35b V1K_GPUS=1 bin/v1k-cuda   # Qwen4-35B-A3B, 1x V100 (32GB or 16GB)
 ```
 
 ---
@@ -95,6 +106,7 @@ make -C cuda -j$(nproc) V1K_GPUS=1 bin/v1k-cuda   # 1x V100 (32GB or 16GB)
 ### Main Environment Variables (`V1K_*`)
 | Variable | Default | What it does |
 |---|---|---|
+| `V1K_MODEL` | `fnx` | Compile-time model target (`fnx` for Qwen3.8-Flash-Next, `35b` for Qwen4-35B-A3B) |
 | `V1K_GPUS` | `3` | Compile-time GPU count (`1`, `2`, `3`, `4`, `6`, `8`) |
 | `V1K_PF_ROWS` | `4096` | Prefill chunk size (multiple of 16, up to `8192`) |
 | `V1K_PF_RING_Q8` | `1` | Q8_32 compressed PCIe prefill ring (1.88x less PCIe traffic) |

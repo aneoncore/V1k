@@ -1075,6 +1075,34 @@ void gemv_f32_t(const float* W, const float* x, float* y, int rows, cudaStream_t
 }
 }  // namespace
 
+template <int T>
+__global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                                                   int rows, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const uint4* w8 = reinterpret_cast<const uint4*>(W + (size_t) row * n);
+    float s[T] = {};
+    for (int c = lane; c < n / 8; c += 32) {
+        const uint4 u = __ldg(w8 + c);
+        const uint16_t* h = reinterpret_cast<const uint16_t*>(&u);
+        float w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = __uint_as_float((unsigned) h[j] << 16);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 a = *reinterpret_cast<const float4*>(x + (size_t) t * n + c * 8);
+            const float4 b = *reinterpret_cast<const float4*>(x + (size_t) t * n + c * 8 + 4);
+            s[t] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * b.x + w[5] * b.y + w[6] * b.z + w[7] * b.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float v = wsum(s[t]);
+        if (lane == 0) y[(size_t) t * rows + row] = v;
+    }
+}
+
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st) {
     if (n != N) throw std::runtime_error("gemv_f32: rows of N columns only");
     cudaStream_t s = (cudaStream_t) st;
@@ -1098,6 +1126,32 @@ void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, 
         default: throw std::runtime_error("gemv_f32: T out of range");
     }
     ck_launch("gemv_f32");
+}
+
+void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st) {
+    if (n % 8) throw std::runtime_error("gemv_bf16: n must be a multiple of 8");
+    cudaStream_t s = (cudaStream_t) st;
+    const int grid = (rows + 7) / 8;
+    switch (T) {
+        case 1:  k_gemv_bf16<1><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 2:  k_gemv_bf16<2><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 3:  k_gemv_bf16<3><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 4:  k_gemv_bf16<4><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 5:  k_gemv_bf16<5><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 6:  k_gemv_bf16<6><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 7:  k_gemv_bf16<7><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 8:  k_gemv_bf16<8><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 9:  k_gemv_bf16<9><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 10: k_gemv_bf16<10><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 11: k_gemv_bf16<11><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 12: k_gemv_bf16<12><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 13: k_gemv_bf16<13><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 14: k_gemv_bf16<14><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 15: k_gemv_bf16<15><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        case 16: k_gemv_bf16<16><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        default: throw std::runtime_error("gemv_bf16: T out of range");
+    }
+    ck_launch("gemv_bf16");
 }
 
 #endif
@@ -1151,9 +1205,9 @@ int hc_prepare(float* scratch, int cap) {
 }
 
 void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
-             const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
+             const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
              void* q8, const HcRing* ring) {
-    HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
+    HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, inj_q8, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
              (block_q8_1*) q8};
     if (ring && ring->r) {
         a.do_ring = true;
@@ -2455,6 +2509,17 @@ __global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n,
     const float r = rsqrtf(block_sum(s, sh) / (float) n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * w[i];
 }
+// y[t][c] = x[t][c] / sqrt(mean(x[t][c]^2) + eps) * w[c], a block per (t, c)
+__global__ void k_rms_norm_streams(const float* x, const float* w, float* y, float eps) {
+    __shared__ float sh[32];
+    const int idx = blockIdx.x, c = idx % HC;
+    const float* xr = x + (size_t) idx * N;
+    const float* wr = w + (size_t) c * N;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) s += xr[i] * xr[i];
+    const float r = rsqrtf(block_sum(s, sh) / (float) N + eps);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) y[(size_t) idx * N + i] = xr[i] * r * wr[i];
+}
 // R[t][c][i] = h[t][c][i] + e[t][i]
 __global__ void k_add_streams(const float* h, const float* e, float* R) {
     const int t = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2466,6 +2531,10 @@ __global__ void k_add_streams(const float* h, const float* e, float* R) {
 void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, float eps, void* st) {
     k_rms_norm_rows<<<rows, 1024, 0, (cudaStream_t) st>>>(x, w, y, n, eps);
     ck_launch("rms_norm_rows");
+}
+void rms_norm_streams(const float* x, const float* w, float* y, int T, float eps, void* st) {
+    k_rms_norm_streams<<<T * HC, 1024, 0, (cudaStream_t) st>>>(x, w, y, eps);
+    ck_launch("rms_norm_streams");
 }
 void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     k_add_streams<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(h, e, R);

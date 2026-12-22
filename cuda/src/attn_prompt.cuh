@@ -175,7 +175,9 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     }
     __syncthreads();
     if (orow < ATT_QPK) {
-        const int h = kvh * ATT_QPK + orow, k = h / ATT_OWN, hl = h % ATT_OWN;
+        const int h = kvh * ATT_QPK + orow;
+        const int k = qhead_card(NCARD, h);
+        const int hl = h - qhead_lo(NCARD, k);
         float* dst = part + (((size_t) k * C + t) * ATT_OWN + hl) * AP_W;
 #pragma unroll
         for (int j = 0; j < 16; ++j) dst[ocol + 16 * j] = o[j];
@@ -190,6 +192,8 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
 __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ own, const float* __restrict__ recv,
                                                       const float* __restrict__ qg, float* __restrict__ out, int C, int card) {
     const int t = blockIdx.x, hl = blockIdx.y, i = threadIdx.x;
+    const int nq = qhead_count(NCARD, card);
+    if (hl >= nq) return;
     const size_t at = ((size_t) t * ATT_OWN + hl) * AP_W;
     float m = own[at + HD], z = own[at + HD + 1], a = own[at + i];
 #pragma unroll
@@ -197,8 +201,8 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ 
         const float* src = recv + (size_t) k * C * ATT_OWN * AP_W + at;
         att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
     }
-    const int hg = card * ATT_OWN + hl;
-    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+    const int hg = qhead_lo(NCARD, card) + hl;
+    out[((size_t) t * nq + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
 }
 
 }  // namespace
