@@ -505,6 +505,7 @@ impl CudaEngine {
                     Err(_) => {
                         warn!("v1k-engine: QUIT timed out, killing child");
                         let _ = guard.child.kill().await;
+                        let _ = guard.child.wait().await;
                     }
                 }
             }
@@ -520,6 +521,7 @@ impl CudaEngine {
                     Err(_) => {
                         warn!("v1k-engine: QUIT timed out, killing child");
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
                     }
                 }
             }

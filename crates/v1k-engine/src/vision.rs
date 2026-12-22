@@ -1,19 +1,28 @@
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tracing::info;
 use v1k_core::VisionConfig;
 
+const VISION_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const VISION_ENCODE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_VISION_CACHE_ENTRIES: usize = 64;
+
+static VISION_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 struct VisionInner {
     _child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     cache: HashMap<String, (PathBuf, usize)>,
+    cache_order: VecDeque<String>,
 }
 
 pub struct VisionEncoder {
@@ -21,9 +30,16 @@ pub struct VisionEncoder {
     inner: Mutex<VisionInner>,
 }
 
+impl Drop for VisionEncoder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 impl VisionEncoder {
     pub async fn start(cfg: &VisionConfig, ld_library_path: Option<&str>) -> Result<Self> {
-        let dir = PathBuf::from("/tmp/v1k-vision");
+        let seq = VISION_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("v1k-vision-{}-{}", std::process::id(), seq));
         std::fs::create_dir_all(&dir)?;
 
         let mut cmd = Command::new(&cfg.exe);
@@ -55,7 +71,12 @@ impl VisionEncoder {
         let stdout = child.stdout.take().context("vision stdout missing")?;
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        reader.read_line(&mut line).await?;
+        let n = tokio::time::timeout(VISION_READY_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .context("timed out waiting for vision encoder READY")??;
+        if n == 0 {
+            bail!("vision encoder exited before reporting READY");
+        }
         if !line.starts_with("READY") {
             bail!("vision encoder did not report READY: {}", line.trim());
         }
@@ -67,17 +88,26 @@ impl VisionEncoder {
                 stdin,
                 stdout: reader,
                 cache: HashMap::new(),
+                cache_order: VecDeque::new(),
             }),
         })
     }
 
     pub async fn encode_source(&self, source: &str) -> Result<(PathBuf, usize)> {
         let data = load_image_bytes(source).await?;
-        let key = format!("{:x}", md5_or_hash(&data));
+        let key = format!("{:032x}", fnv1a_128(&data));
         let mut guard = self.inner.lock().await;
-        if let Some(hit) = guard.cache.get(&key) {
+        if let Some(hit) = guard.cache.get(&key).cloned() {
             if hit.0.exists() {
-                return Ok(hit.clone());
+                if let Some(pos) = guard.cache_order.iter().position(|k| k == &key) {
+                    guard.cache_order.remove(pos);
+                }
+                guard.cache_order.push_back(key);
+                return Ok(hit);
+            }
+            guard.cache.remove(&key);
+            if let Some(pos) = guard.cache_order.iter().position(|k| k == &key) {
+                guard.cache_order.remove(pos);
             }
         }
         let img_name = format!("{}.img", key);
@@ -86,15 +116,26 @@ impl VisionEncoder {
         let out_path = self.dir.join(&out_name);
         tokio::fs::write(&img_path, &data).await?;
 
-        guard
-            .stdin
-            .write_all(format!("ENC {} {}\n", img_name, out_name).as_bytes())
-            .await?;
-        guard.stdin.flush().await?;
+        let write_res = tokio::time::timeout(VISION_ENCODE_TIMEOUT, async {
+            guard
+                .stdin
+                .write_all(format!("ENC {} {}\n", img_name, out_name).as_bytes())
+                .await?;
+            guard.stdin.flush().await
+        })
+        .await;
+        if let Err(_) | Ok(Err(_)) = write_res {
+            let _ = tokio::fs::remove_file(&img_path).await;
+            bail!("vision encoder write failed or timed out");
+        }
 
         let mut line = String::new();
-        guard.stdout.read_line(&mut line).await?;
+        let read_res = tokio::time::timeout(VISION_ENCODE_TIMEOUT, guard.stdout.read_line(&mut line)).await;
         let _ = tokio::fs::remove_file(&img_path).await;
+        let n = read_res.context("timed out waiting for vision encoder response")??;
+        if n == 0 {
+            bail!("vision encoder exited unexpectedly during encode");
+        }
         let trimmed = line.trim();
         if !trimmed.starts_with("OK") {
             bail!("vision encode failed: {}", trimmed);
@@ -102,15 +143,30 @@ impl VisionEncoder {
         let n_tok: usize = trimmed
             .split_whitespace()
             .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        guard.cache.insert(key, (out_path.clone(), n_tok));
+            .context("vision encoder OK response missing token count")?
+            .parse()
+            .with_context(|| format!("invalid vision token count in response: '{}'", trimmed))?;
+        if n_tok == 0 {
+            let _ = tokio::fs::remove_file(&out_path).await;
+            bail!("vision encoder returned 0 image tokens");
+        }
+
+        while guard.cache.len() >= MAX_VISION_CACHE_ENTRIES {
+            if let Some(old_key) = guard.cache_order.pop_front() {
+                if let Some((old_path, _)) = guard.cache.remove(&old_key) {
+                    let _ = tokio::fs::remove_file(&old_path).await;
+                }
+            } else {
+                break;
+            }
+        }
+        guard.cache.insert(key.clone(), (out_path.clone(), n_tok));
+        guard.cache_order.push_back(key);
         Ok((out_path, n_tok))
     }
 }
 
-fn md5_or_hash(data: &[u8]) -> u128 {
-    // Fast FNV-1a 128-bit hash for image cache keys
+fn fnv1a_128(data: &[u8]) -> u128 {
     let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
     for &b in data {
         h ^= b as u128;

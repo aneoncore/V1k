@@ -54,6 +54,26 @@ impl EngineManager {
         let pid = pid.to_string();
         let profile = profile.clone();
 
+        // Validate and load tokenizer before tearing down the running model
+        *self.status_msg.write() = format!("loading tokenizer for {}", pid);
+        let tok_dir = profile.tokenizer_dir.clone();
+        let tok_kind = profile.tokenizer_kind.clone();
+        let tokenizer = match tokio::task::spawn_blocking(move || {
+            V1kTokenizer::load(&tok_kind, &tok_dir)
+        })
+        .await
+        {
+            Ok(Ok(t)) => Arc::new(t),
+            Ok(Err(e)) => {
+                *self.status_msg.write() = format!("tokenizer load failed ({}): {}", pid, e);
+                return Err(e);
+            }
+            Err(e) => {
+                *self.status_msg.write() = format!("tokenizer task failed ({}): {}", pid, e);
+                return Err(e.into());
+            }
+        };
+
         // Shut down previous engine cleanly so VRAM is 100% freed before starting the next
         let prev = self.loaded.write().take();
         if let Some(old) = prev {
@@ -62,13 +82,6 @@ impl EngineManager {
             drop(old);
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         }
-
-        *self.status_msg.write() = format!("loading tokenizer for {}", pid);
-        let tok_dir = profile.tokenizer_dir.clone();
-        let tok_kind = profile.tokenizer_kind.clone();
-        let tokenizer = tokio::task::spawn_blocking(move || V1kTokenizer::load(&tok_kind, &tok_dir))
-            .await??;
-        let tokenizer = Arc::new(tokenizer);
 
         let vision = if let Some(vcfg) = &profile.vision {
             *self.status_msg.write() = format!("starting vision encoder for {}", pid);
@@ -85,9 +98,19 @@ impl EngineManager {
         };
 
         *self.status_msg.write() = format!("loading CUDA weights for {} onto V100s", pid);
-        let engine = Arc::new(
-            CudaEngine::start(&profile, self.progress.clone(), self.active_requests.clone()).await?,
-        );
+        let engine = match CudaEngine::start(
+            &profile,
+            self.progress.clone(),
+            self.active_requests.clone(),
+        )
+        .await
+        {
+            Ok(e) => Arc::new(e),
+            Err(e) => {
+                *self.status_msg.write() = format!("load failed ({}): {}", pid, e);
+                return Err(e);
+            }
+        };
 
         let lm = Arc::new(LoadedModel {
             profile_id: pid.clone(),
@@ -159,6 +182,14 @@ impl EngineManager {
             let Some(pad_id) = lm.tokenizer.image_pad_id() else {
                 bail!("tokenizer has no <|image_pad|> token");
             };
+            let placeholders = final_ids.iter().filter(|&&id| id == pad_id).count();
+            if placeholders != image_sources.len() {
+                bail!(
+                    "image placeholder mismatch: {} placeholders, {} images",
+                    placeholders,
+                    image_sources.len()
+                );
+            }
             let mut counts = Vec::with_capacity(image_sources.len());
             for src in image_sources {
                 let (path, n_tok) = vision.encode_source(src).await?;
