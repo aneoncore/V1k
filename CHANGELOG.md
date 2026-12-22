@@ -1,14 +1,8 @@
 # Changelog
 
-## v0.1.1 (In Progress)
+## v0.1.2 (Planned)
 
-- **Qwen4-35B-A3B Native Support (`V1K_MODEL=35b`) [Completed]:**
-  - Added full `V1K_MODEL=35b` build target (`N=2048, NL=40, NEXP=256, TOPK=8, FF=512, NQH=16, NKVH=2, HD=256`) with uneven query-head sharding across 1/2/3/4/6/8 V100s, merged `Q8_0` HC down-inject, BF16 PLE projections & table dequantization, and native in-GGUF `blk.40` MTP drafting (`--mtp nextn`).
-  - Added native Volta Tensor Core (`HMMA.884`) `MmTile` prefill dequantizers for `IQ2_XXS`, `IQ2_XS`, and `IQ1_M` in `moe_mma.cuh`/`moe_mma.cu` so mixed-quant `GSQ-RCO-IQ3_S` models run 100% of layers on Tensor Cores (2.55x faster cold prefill: `29.44s -> 11.53s` at 64k Cold).
-  - Benchmarked across all 4 V100 tiers (`3x32GB`, `2x32GB`, `1x32GB`, `1x16GB`) vs. Strata `0.1.89`: sweeps 100% of metrics on 1x32GB and 1x16GB, and hits up to `204.4 tok/s` solo decode, `353 ms` warm TTFT, and `229.1 wall tok/s` at 64k C=4 on multi-GPU.
-- **1x V100-16GB Qwen3.8-Flash-Next Optimization [Completed]:**
-  - Hybrid AVX2 multi-token CPU+GPU MoE decode (`cpu_moe.hpp`), full VRAM INT8 KV cache (`331k` positions inside `16,384 MiB`), and `2048x8` coalesced sub-batch staging; beats Strata `0.1.84` on all 4 TTFT tiers, `64k Cold` total wall time, and `64k C=4` concurrency.
-- **Benchmark Harness Overhaul (`bench/realworld_bench.py`, `BENCHMARKS.md`) [Planned]:**
+- **Benchmark Harness Overhaul & Re-run (`bench/realworld_bench.py`, `BENCHMARKS.md`):**
   - *[Critical]* Fix token-count fallback so throughput numbers cannot be skewed by missing usage fields.
   - *[Critical]* Measure actual prompt tokens to validate the 64k and 128k context tiers.
   - *[High]* Verify prefix cache hits explicitly so warm tests are proven warm.
@@ -18,6 +12,17 @@
   - *[Medium]* Record corpus manifest and hash for full reproducibility.
   - *[Medium]* Capture GPU telemetry (clocks, power, temps, VRAM) alongside benchmark runs.
   - *[Medium]* Correct decode TPS calculation for consistent cross-engine comparison.
+
+## v0.1.1 (2026-12-22)
+
+- **Qwen4-35B-A3B Native Support (`V1K_MODEL=35b`):**
+  - Added full `V1K_MODEL=35b` build target (`N=2048, NL=40, NEXP=256, TOPK=8, FF=512, NQH=16, NKVH=2, HD=256`) with uneven query-head sharding across 1/2/3/4/6/8 V100s, merged `Q8_0` HC down-inject, BF16 PLE projections & table dequantization, and native in-GGUF `blk.40` MTP drafting (`--mtp nextn`).
+  - Added native Volta Tensor Core (`HMMA.884`) `MmTile` prefill dequantizers for `IQ2_XXS`, `IQ2_XS`, and `IQ1_M` in `moe_mma.cuh`/`moe_mma.cu` so mixed-quant `GSQ-RCO-IQ3_S` models run 100% of layers on Tensor Cores (2.55x faster cold prefill: `29.44s -> 11.53s` at 64k Cold).
+  - Benchmarked across all 4 V100 tiers (`3x32GB`, `2x32GB`, `1x32GB`, `1x16GB`) vs. Strata `0.1.89`: sweeps 100% of metrics on 1x32GB and 1x16GB, and hits up to `204.4 tok/s` solo decode, `353 ms` warm TTFT, and `229.1 wall tok/s` at 64k C=4 on multi-GPU.
+- **1x V100-16GB Qwen3.8-Flash-Next Optimization:**
+  - Hybrid AVX2 multi-token CPU+GPU MoE decode (`cpu_moe.hpp`), full VRAM INT8 KV cache (`331k` positions inside `16,384 MiB`), and `2048x8` coalesced sub-batch staging; beats Strata `0.1.84` on all 4 TTFT tiers, `64k Cold` total wall time, and `64k C=4` concurrency.
+- **Doc & Runtime Cleanup:**
+  - Removed context-inheriting subagent behavior and references from docs; updated `README.md`, `BENCHMARKS.md`, and `v1k.example.toml` with full Qwen4-35B-A3B support and 4-tier benchmarks.
 
 ## v0.1.0 (Initial Public Release)
 

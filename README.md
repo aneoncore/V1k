@@ -117,4 +117,4 @@ make -C cuda -j$(nproc) V1K_MODEL=35b V1K_GPUS=1 bin/v1k-cuda   # Qwen4-35B-A3B,
 | `V1K_ARENA_RESERVE_MIB` | `512` | Free VRAM headroom reserved per card (`384` works well on tuned 3x32GB) |
 | `V1K_TREE` | `0` | Speculative tree verification (`0` for 512-expert MoE, `1` for dense models) |
 
-See [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md) for credits and [CHANGELOG.md](CHANGELOG.md) for the `v0.1.0` summary.
+See [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md) for credits and [CHANGELOG.md](CHANGELOG.md) for release notes.
