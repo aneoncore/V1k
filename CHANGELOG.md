@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.1 (Planned)
+
+- **Qwen 4 35B-A3B Inference:** Bring Qwen 4 35B-A3B to serviceable, verified inference on V100 hardware.
+- **Benchmark Harness Overhaul & Re-run (`bench/realworld_bench.py`, `BENCHMARKS.md`):**
+  - *[Critical]* Fix token-count fallback so throughput numbers cannot be skewed by missing usage fields.
+  - *[Critical]* Measure actual prompt tokens to validate the 64k and 128k context tiers.
+  - *[High]* Verify prefix cache hits explicitly so warm tests are proven warm.
+  - *[High]* Clarify concurrent-prefix vs. cloned-agent testing so concurrency claims stay exact.
+  - *[High]* Add repeated trials (multi-run stats) instead of single-shot runs.
+  - *[Medium]* Separate reasoning TTFT (`<think>`) from visible-answer TTFT.
+  - *[Medium]* Record corpus manifest and hash for full reproducibility.
+  - *[Medium]* Capture GPU telemetry (clocks, power, temps, VRAM) alongside benchmark runs.
+  - *[Medium]* Correct decode TPS calculation for consistent cross-engine comparison.
+
 ## v0.1.0 (Initial Public Release)
 
 First public release of V1k, consolidating all internal Volta (`sm_70`) bring-up, Rust rewrite, multi-agent scheduling, and low-VRAM work into a clean `0.1.0` baseline:
