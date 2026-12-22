@@ -43,6 +43,7 @@ struct ActiveSlot {
     prompt_tokens: usize,
     prompt_ms: f64,
     reused_tokens: usize,
+    prefill_t0: std::time::Instant,
     first_generated: usize,
     first_tok_decode_ms: f64,
     first_finish: String,
@@ -384,6 +385,7 @@ impl CudaEngine {
                         prompt_tokens: prompt_ids.len(),
                         prompt_ms: 0.0,
                         reused_tokens: 0,
+                        prefill_t0: std::time::Instant::now(),
                         first_generated: 0,
                         first_tok_decode_ms: 0.0,
                         first_finish: "stop".to_string(),
@@ -507,6 +509,7 @@ impl CudaEngine {
 
         p.stdin.write_all(cmd.as_bytes()).await?;
         p.stdin.flush().await?;
+        let prefill_t0 = std::time::Instant::now();
 
         let mut stopped = false;
         let mut line = String::new();
@@ -540,7 +543,7 @@ impl CudaEngine {
                     }
                 }
             } else if let Some(rest) = trimmed.strip_prefix("PP ") {
-                if let Some(prog) = parse_pp(rest, prompt_ids.len()) {
+                if let Some(prog) = parse_pp(rest, prefill_t0) {
                     *self.progress.write() = Some(prog.clone());
                     let _ = tx.send(EngineEvent::Prefill(prog));
                 }
@@ -701,7 +704,7 @@ async fn batch_reader_loop(
             let mut st = state.write();
             if let Some(slot) = st.admitting_slot {
                 if let Some(sl) = st.slots.get_mut(&slot) {
-                    if let Some(prog) = parse_pp(rest, sl.prompt_tokens) {
+                    if let Some(prog) = parse_pp(rest, sl.prefill_t0) {
                         *progress.write() = Some(prog.clone());
                         let _ = sl.tx.send(EngineEvent::Prefill(prog));
                     }
@@ -811,19 +814,22 @@ fn fail_all_slots(state: &Arc<RwLock<BatchState>>, msg: String) {
     }
 }
 
-fn parse_pp(rest: &str, _default_total: usize) -> Option<PrefillProgress> {
+fn parse_pp(rest: &str, prefill_t0: std::time::Instant) -> Option<PrefillProgress> {
     let f: Vec<&str> = rest.split_whitespace().collect();
     if f.len() < 2 {
         return None;
     }
     let done = f[0].parse::<usize>().ok()?;
     let total = f[1].parse::<usize>().ok()?;
-    let elapsed_ms = f.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let elapsed_ms = f
+        .get(2)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or_else(|| prefill_t0.elapsed().as_secs_f64() * 1000.0);
     let tok_s = f
         .get(3)
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or_else(|| {
-            if elapsed_ms > 0.0 {
+            if elapsed_ms > 0.0 && done > 0 {
                 done as f64 * 1000.0 / elapsed_ms
             } else {
                 0.0
