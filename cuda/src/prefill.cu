@@ -407,6 +407,7 @@ struct Engine::Pf {
     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
     // V1k Frontier 5: Hybrid AVX-512/AVX-2 CPU+GPU prefill buffers (allocated only on NCARD == 1 with ExpertCache)
     bool cpu_pf = false;
+    int cpu_pf_cap = 0;                    // max C supported by cpu_pf buffers (512 for short-suffix auto mode, pf_c_ if FNX_CPU_PF=1)
     uint8_t* d_gpu_mask = nullptr;         // [NL * NEXP]
     uint8_t* h_gpu_mask = nullptr;         // pinned [NL * NEXP]
     int* h_topi = nullptr;                 // pinned [pf_c * TOPK]
@@ -422,12 +423,14 @@ struct Engine::Pf {
     __half* xhk[Engine::PF_PASS] = {};
     int* topik[Engine::PF_PASS] = {};
     float* topwk[Engine::PF_PASS] = {};
+    static constexpr int SB_RING = 512;
     uint8_t* d_sb_mask = nullptr;          // [2 * NEXP] ping-pong device masks
-    uint8_t* h_sb_mask = nullptr;          // pinned [2 * NEXP]
+    uint8_t* h_sb_mask = nullptr;          // pinned [SB_RING * NEXP]
     const char** ep_sb_gu[2] = {};         // ping-pong device expert pointer tables [NEXP]
     const char** ep_sb_dn[2] = {};
-    const char** h_sb_gu[2] = {};          // pinned [NEXP]
-    const char** h_sb_dn[2] = {};
+    const char** h_sb_gu = nullptr;        // pinned [SB_RING * NEXP]
+    const char** h_sb_dn = nullptr;        // pinned [SB_RING * NEXP]
+    int sb_ring_pos = 0;
 };
 
 namespace {
@@ -852,24 +855,27 @@ void Engine::prefill_alloc() {
                         p->topwk[k] = palloc<float>((size_t) pf_c_ * TOPK);
                     }
                     p->d_sb_mask = palloc<uint8_t>(2 * NEXP);
-                    ckc(cudaMallocHost(&p->h_sb_mask, 2 * NEXP), "sb mask"); own_pinned(p->h_sb_mask);
+                    ckc(cudaMallocHost(&p->h_sb_mask, (size_t) Pf::SB_RING * NEXP), "sb mask"); own_pinned(p->h_sb_mask);
+                    ckc(cudaMallocHost(&p->h_sb_gu, (size_t) Pf::SB_RING * NEXP * sizeof(char*)), "sb gu"); own_pinned(p->h_sb_gu);
+                    ckc(cudaMallocHost(&p->h_sb_dn, (size_t) Pf::SB_RING * NEXP * sizeof(char*)), "sb dn"); own_pinned(p->h_sb_dn);
                     for (int b = 0; b < 2; ++b) {
                         p->ep_sb_gu[b] = (const char**) palloc<char*>(NEXP);
                         p->ep_sb_dn[b] = (const char**) palloc<char*>(NEXP);
-                        ckc(cudaMallocHost(&p->h_sb_gu[b], NEXP * sizeof(char*)), "sb gu"); own_pinned(p->h_sb_gu[b]);
-                        ckc(cudaMallocHost(&p->h_sb_dn[b], NEXP * sizeof(char*)), "sb dn"); own_pinned(p->h_sb_dn[b]);
                     }
                 }
                 p->cpu_pf = env_int("FNX_CPU_PF", 0) != 0;
-                if (p->cpu_pf) {
+                const bool auto_short_cpu = !p->cpu_pf && (env_int("FNX_CPU_DECODE", 0) != 0);
+                if (p->cpu_pf || auto_short_cpu) {
+                    const int cap = p->cpu_pf ? pf_c_ : std::min(pf_c_, 512);
+                    p->cpu_pf_cap = cap;
                     p->d_gpu_mask = palloc<uint8_t>((size_t) NL * NEXP);
                     ckc(cudaMallocHost(&p->h_gpu_mask, (size_t) NL * NEXP), "cpu_pf mask"); own_pinned(p->h_gpu_mask);
-                    ckc(cudaMallocHost(&p->h_topi, (size_t) pf_c_ * TOPK * sizeof(int)), "cpu_pf topi"); own_pinned(p->h_topi);
-                    ckc(cudaMallocHost(&p->h_mixed, (size_t) pf_c_ * N * sizeof(float)), "cpu_pf mixed"); own_pinned(p->h_mixed);
-                    ckc(cudaMallocHost(&p->h_cpu_part, (size_t) pf_c_ * TOPK * N * sizeof(float)), "cpu_pf part"); own_pinned(p->h_cpu_part);
-                    ckc(cudaMallocHost(&p->h_cpu_idx, (size_t) pf_c_ * TOPK * sizeof(int)), "cpu_pf idx"); own_pinned(p->h_cpu_idx);
-                    p->d_cpu_idx = palloc<int>((size_t) pf_c_ * TOPK);
-                    p->d_cpu_part = palloc<float>((size_t) pf_c_ * TOPK * N);
+                    ckc(cudaMallocHost(&p->h_topi, (size_t) cap * TOPK * sizeof(int)), "cpu_pf topi"); own_pinned(p->h_topi);
+                    ckc(cudaMallocHost(&p->h_mixed, (size_t) cap * N * sizeof(float)), "cpu_pf mixed"); own_pinned(p->h_mixed);
+                    ckc(cudaMallocHost(&p->h_cpu_part, (size_t) cap * TOPK * N * sizeof(float)), "cpu_pf part"); own_pinned(p->h_cpu_part);
+                    ckc(cudaMallocHost(&p->h_cpu_idx, (size_t) cap * TOPK * sizeof(int)), "cpu_pf idx"); own_pinned(p->h_cpu_idx);
+                    p->d_cpu_idx = palloc<int>((size_t) cap * TOPK);
+                    p->d_cpu_part = palloc<float>((size_t) cap * TOPK * N);
                     ckc(cudaEventCreateWithFlags(&p->ev_top10, cudaEventDisableTiming), "ev_top10"); own_event(p->ev_top10);
                     ckc(cudaEventCreateWithFlags(&p->ev_cpu_in, cudaEventDisableTiming), "ev_cpu_in"); own_event(p->ev_cpu_in);
                 }
@@ -1009,7 +1015,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     // box's NVMe), so the passes start at one chunk and double: a pass hides the next one's reads while those take less
     // than its GPU time (~0.1 ms of reads against ~0.26 ms a row), and a one-chunk pass followed by a whole one did not
     // (2.0 s for the one chunk's 1.06)
-    const size_t first = m_.ple_rows->mode() == PleRows::Mode::DISK ? std::min(per, (size_t) pf_c_) : per;
+    const bool full_first = (NCARD == 1) && pf_[0]->subbatch_on;
+    const size_t first = (!full_first && m_.ple_rows->mode() == PleRows::Mode::DISK) ? std::min(per, (size_t) pf_c_) : per;
     auto chunks_of = [&](size_t i0, int half, size_t span) {
         std::vector<PfChunk> ch;
         for (size_t i = i0; i < std::min(nt, i0 + span); i += pf_c_) {
@@ -1048,6 +1055,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     for (int j = 0; j < nk; ++j) pos0[(size_t) j] = pos_ + rows, rows += (int) chunks[(size_t) j].tokens.size();
     if (pos_ + rows > max_ctx_) throw Refused("prefill: context full");
     ensure_pages(pos_ + rows);
+    if constexpr (NCARD == 1) {
+        if (staging && pf_[0]->cpu_pf_cap > 0 && rows <= pf_[0]->cpu_pf_cap && nk == 1) staging = false;
+    }
     // the next pass's rows on a thread of their own from here: enqueueing this pass keeps this one busy for ~70% of the
     // pass (3.8 of 5.5 s for 16,384 rows), and FNX_NGRAM=disk's reads (~1.7 s for those rows on this box's NVMe) after it
     // went unhidden: a cold 62,793-token read 23.1 s against 17.1 s with every row cached. It writes only the other
@@ -1129,7 +1139,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaMemcpyAsync(p.ep_dn, p.ep_hdn, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, b.st), "tables");
             if (p.cpu_pf) ckc(cudaMemcpyAsync(p.d_gpu_mask, p.h_gpu_mask, (size_t) NL * NEXP, cudaMemcpyHostToDevice, b.st), "cpu_pf mask");
         });
-    else if (pf_[0]->cpu_pf)
+    else if (pf_[0]->cpu_pf || (pf_[0]->cpu_pf_cap > 0 && C <= pf_[0]->cpu_pf_cap))
         each([&](int, CardBuf& b, const CardW& w, Pf& p) {
             ckc(cudaMemcpyAsync(p.slot_h, w.ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");
             ckc(cudaStreamSynchronize(b.st), "slots");
@@ -1161,7 +1171,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             k_pf_streams<<<grid_for((size_t) C * D), 256, 0, b.st>>>(p.xf, p.R, C);
         });
     }
-    if (staging) stage_in(0);
+    if (staging && !(NCARD == 1 && pf_[0]->subbatch_on && pf_[0]->in_place > 0)) stage_in(0);
     const auto t_up = std::chrono::steady_clock::now();
     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
@@ -1300,6 +1310,68 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 for (int e = 0; e < NEXP; ++e) if (p.slot_h[l * NEXP + e] < 0) ram_exps.push_back(e);
                 const int n_batches = std::max(1, ((int) ram_exps.size() + fit - 1) / fit);
 
+                // Helper: enqueue coalesced async DMA for sub-batch bi into stage[bi & 1] on p.cs
+                auto enqueue_sb = [&](int bi) {
+                    const int buf = bi & 1;
+                    const int rslot = (p.sb_ring_pos++) & (Pf::SB_RING - 1);
+                    const int i0 = bi * fit, i1 = std::min((int) ram_exps.size(), i0 + fit);
+                    const int cnt_b = i1 - i0;
+                    char* gu_at = p.stage[buf];
+                    char* dn_at = gu_at + (size_t) cnt_b * gs;
+                    ckc(cudaStreamWaitEvent(p.cs, p.ev_done[buf], 0), "sb wait done");
+                    uint8_t* hm = p.h_sb_mask + (size_t) rslot * NEXP;
+                    const char** hgu = p.h_sb_gu + (size_t) rslot * NEXP;
+                    const char** hdn = p.h_sb_dn + (size_t) rslot * NEXP;
+                    std::memset(hm, 0, NEXP);
+                    if (bi == 0) {
+                        // Batch 0 also includes all VRAM-resident experts!
+                        for (int e = 0; e < NEXP; ++e) {
+                            const int sl_e = p.slot_h[l * NEXP + e];
+                            if (sl_e >= 0) {
+                                const int q = w.ec.pool_of[l];
+                                const char* at = w.ec.pool[q] + (size_t) (sl_e - w.ec.s0[q]) * w.ec.slot_bytes[q];
+                                hgu[e] = at;
+                                hdn[e] = at + w.ec.dn_off[q];
+                                hm[e] = 1;
+                            }
+                        }
+                    }
+                    // Coalesce contiguous host expert runs into large DMAs (cuts ~1000 calls/layer down to ~2-6!)
+                    int k = 0;
+                    while (k < cnt_b) {
+                        const int e0 = ram_exps[(size_t) (i0 + k)];
+                        const size_t gi0 = (size_t) l * NEXP + e0;
+                        const char* gu_src0 = w.ec_host_gu[gi0];
+                        const char* dn_src0 = w.ec_host_dn[gi0];
+                        char* gu_dst0 = gu_at + (size_t) k * gs;
+                        char* dn_dst0 = dn_at + (size_t) k * ds;
+                        int run = 1;
+                        hgu[e0] = gu_dst0;
+                        hdn[e0] = dn_dst0;
+                        hm[e0] = 1;
+                        while (k + run < cnt_b) {
+                            const int en = ram_exps[(size_t) (i0 + k + run)];
+                            const size_t gin = (size_t) l * NEXP + en;
+                            if (w.ec_host_gu[gin] != gu_src0 + (size_t) run * gs ||
+                                w.ec_host_dn[gin] != dn_src0 + (size_t) run * ds) break;
+                            hgu[en] = gu_dst0 + (size_t) run * gs;
+                            hdn[en] = dn_dst0 + (size_t) run * ds;
+                            hm[en] = 1;
+                            ++run;
+                        }
+                        ckc(cudaMemcpyAsync(gu_dst0, gu_src0, (size_t) run * gs, cudaMemcpyHostToDevice, p.cs), "sb gu dma");
+                        ckc(cudaMemcpyAsync(dn_dst0, dn_src0, (size_t) run * ds, cudaMemcpyHostToDevice, p.cs), "sb dn dma");
+                        k += run;
+                    }
+                    ckc(cudaMemcpyAsync(p.ep_sb_gu[buf], hgu, NEXP * sizeof(char*), cudaMemcpyHostToDevice, p.cs), "sb ep gu");
+                    ckc(cudaMemcpyAsync(p.ep_sb_dn[buf], hdn, NEXP * sizeof(char*), cudaMemcpyHostToDevice, p.cs), "sb ep dn");
+                    ckc(cudaMemcpyAsync(p.d_sb_mask + (size_t) buf * NEXP, hm, NEXP, cudaMemcpyHostToDevice, p.cs), "sb mask");
+                    ckc(cudaEventRecord(p.ev_ready[buf], p.cs), "sb ready");
+                };
+
+                // Start sub-batch 0 DMA BEFORE Phase 1 so it overlaps with hc_read + router + shared expert!
+                enqueue_sb(0);
+
                 // Phase 1: For all nk chunks, run hc_read + router + top10 + shared expert -> init p.bofk[j]!
                 for (int j = 0; j < nk; ++j) {
                     use(j);
@@ -1318,48 +1390,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     k_pfr_init_sh<<<grid_for((size_t) C * N), 256, 0, s>>>(p.bofk[j], p.part, p.logits, C);
                 }
 
-                // Helper: enqueue async DMA for sub-batch bi into stage[bi & 1] on p.cs
-                auto enqueue_sb = [&](int bi) {
-                    const int buf = bi & 1;
-                    const int i0 = bi * fit, i1 = std::min((int) ram_exps.size(), i0 + fit);
-                    const int cnt_b = i1 - i0;
-                    char* gu_at = p.stage[buf];
-                    char* dn_at = gu_at + (size_t) cnt_b * gs;
-                    ckc(cudaStreamWaitEvent(p.cs, p.ev_done[buf], 0), "sb wait done");
-                    uint8_t* hm = p.h_sb_mask + (size_t) buf * NEXP;
-                    std::memset(hm, 0, NEXP);
-                    if (bi == 0) {
-                        // Batch 0 also includes all VRAM-resident experts!
-                        for (int e = 0; e < NEXP; ++e) {
-                            const int sl_e = p.slot_h[l * NEXP + e];
-                            if (sl_e >= 0) {
-                                const int q = w.ec.pool_of[l];
-                                const char* at = w.ec.pool[q] + (size_t) (sl_e - w.ec.s0[q]) * w.ec.slot_bytes[q];
-                                p.h_sb_gu[buf][e] = at;
-                                p.h_sb_dn[buf][e] = at + w.ec.dn_off[q];
-                                hm[e] = 1;
-                            }
-                        }
-                    }
-                    for (int k = 0; k < cnt_b; ++k) {
-                        const int e = ram_exps[(size_t) (i0 + k)];
-                        const size_t gi = (size_t) l * NEXP + e;
-                        char* gdst = gu_at + (size_t) k * gs;
-                        char* ddst = dn_at + (size_t) k * ds;
-                        p.h_sb_gu[buf][e] = gdst;
-                        p.h_sb_dn[buf][e] = ddst;
-                        hm[e] = 1;
-                        ckc(cudaMemcpyAsync(gdst, w.ec_host_gu[gi], gs, cudaMemcpyHostToDevice, p.cs), "sb gu dma");
-                        ckc(cudaMemcpyAsync(ddst, w.ec_host_dn[gi], ds, cudaMemcpyHostToDevice, p.cs), "sb dn dma");
-                    }
-                    ckc(cudaMemcpyAsync(p.ep_sb_gu[buf], p.h_sb_gu[buf], NEXP * sizeof(char*), cudaMemcpyHostToDevice, p.cs), "sb ep gu");
-                    ckc(cudaMemcpyAsync(p.ep_sb_dn[buf], p.h_sb_dn[buf], NEXP * sizeof(char*), cudaMemcpyHostToDevice, p.cs), "sb ep dn");
-                    ckc(cudaMemcpyAsync(p.d_sb_mask + (size_t) buf * NEXP, hm, NEXP, cudaMemcpyHostToDevice, p.cs), "sb mask");
-                    ckc(cudaEventRecord(p.ev_ready[buf], p.cs), "sb ready");
-                };
-
                 // Phase 2: Double-buffered sub-batch loop over all nk chunks!
-                enqueue_sb(0);
                 for (int bi = 0; bi < n_batches; ++bi) {
                     const int buf = bi & 1;
                     if (bi + 1 < n_batches) enqueue_sb(bi + 1);
@@ -1415,7 +1446,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (la.loaded())
                     loop_lora_add(p.mixed, N, p.logits, NEXP + 1, pass, l, LoopTarget::kMoeGate, C, s);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
-                const bool do_cpu = p.cpu_pf && p.layer_has_cpu[l];
+                const bool do_cpu = (p.cpu_pf || (!staging && p.cpu_pf_cap > 0 && C <= p.cpu_pf_cap)) && p.layer_has_cpu[l];
                 if (do_cpu) {
                     ckc(cudaEventRecord(p.ev_top10, s), "ev_top10");
                     ckc(cudaStreamWaitEvent(p.cs, p.ev_top10, 0), "wait top10");

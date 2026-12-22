@@ -318,7 +318,7 @@ private:
     // a pass: up to PF_PASS chunks, each layer over all of them before the next layer (with an ExpertCache the layer's
     // experts not in a slot are copied into VRAM once per pass); a chunk's rows are embedded in its pinned set already.
     // `between` runs on the host while the cards work
-    static constexpr int PF_PASS = 8, PF_SETS = 2 * PF_PASS;
+    static constexpr int PF_PASS = 16, PF_SETS = 2 * PF_PASS;
     struct PfChunk {
         std::vector<int> tokens;
         int after, set;

@@ -2,7 +2,7 @@
 
 A custom Rust + CUDA inference engine built specifically for NVIDIA Tesla V100 (`sm_70`) PCIe cards, from a single 16 GB card up to multi-GPU 3x 32 GB setups.
 
-V1k is a single native Rust binary (`tokio` + `axum`) driving hand-tuned `sm_70` CUDA kernels directly from standard GGUF files. No Python, no `llama-server`, no disk packs. It gives you an OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`), a `/v1/messages` endpoint, native Rust tokenization, concurrent multi-agent slots with live prefix cloning, host-RAM KV streaming for 16 GB cards, and a live web Monitor page at `/` with GPU telemetry and a Conversation Cache view.
+V1k is a single native Rust binary (`tokio` + `axum`) driving hand-tuned `sm_70` CUDA kernels directly from standard GGUF files. No Python, no `llama-server`, no disk packs. It gives you an OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`), a `/v1/messages` endpoint, native Rust tokenization, concurrent multi-agent slots, host-RAM KV streaming for 16 GB cards, and a live web Monitor page at `/` with GPU telemetry and a Conversation Cache view.
 
 ---
 
@@ -32,13 +32,13 @@ Every benchmark number in this repo was measured on my own box, with nothing hid
 
 I tried to base benchmarks in reality, not high scores, with contexts frequently encountered with agentic use. Every number below uses real, non-repeating Rust/CUDA source files (`64k` baseline = ~62.7k tokens, `128k` headline = ~139.4k tokens) with realistic daily sampling (`temperature=0.6`, `top_p=0.95`, `presence_penalty=1.0`) on `Qwen3.8-Flash-Next UD-Q4_K_XL`. See [BENCHMARKS.md](BENCHMARKS.md) for the full breakdown and head-to-head comparisons.
 
-| Hardware Tier | 64k Cold (TTFT / dec) | 64k Warm (TTFT / dec) | **64k C=4** (Bot + 3 Subagents) | 128k Cold (TTFT / dec) | **128k Warm** (TTFT / dec) | **128k C=2** (2 Agents) |
+| Hardware Tier | 64k Cold (TTFT / dec) | 64k Warm (TTFT / dec) | **64k C=4** (4 Concurrent) | 128k Cold (TTFT / dec) | **128k Warm** (TTFT / dec) | **128k C=2** (2 Concurrent) |
 |---|---:|---:|---:|---:|---:|---:|
 | **3x V100-32GB** (96 GiB) | **18.72s** / **145.5 tok/s** | **420 ms** / **143.7 tok/s** | **163.5 wall tok/s** (8.25s) | 44.44s / **136.2 tok/s** | **646 ms** / **157.4 tok/s** | **98.2 wall tok/s** (7.13s) |
 | **2x V100-32GB** (64 GiB) | 26.77s / 99.4 tok/s | 504 ms / 122.4 tok/s | 132.7 wall tok/s (10.52s) | 58.83s / 89.0 tok/s | 836 ms / 116.0 tok/s | 87.0 wall tok/s (8.00s) |
 | **1x V100-32GB** (NVMe) | 56.94s / 54.3 tok/s | 749 ms / 59.1 tok/s | 77.4 wall tok/s (18.09s) | 99.89s / 57.6 tok/s | 910 ms / 58.8 tok/s | 69.1 wall tok/s (10.13s) |
-| **1x V100-16GB** (RAM-KV + NVMe) | 190.5s / 14.4 tok/s | 1,619 ms / 14.1 tok/s | 10.1 wall tok/s (126.1s) | 381.9s / 10.0 tok/s | 2,084 ms / 9.0 tok/s | 7.4 wall tok/s (94.5s) |
-Note: single card 16gb V100 is underperforming; if you only have a single 16gb V100, use strata for the time being. 
+| **1x V100-16GB** (Hybrid AVX2 + NVMe) | **45.99s** / 27.6 tok/s | **939 ms** / 31.3 tok/s | **32.5 wall tok/s** (43.12s) | **106.02s** / 26.0 tok/s | **1,281 ms** / 28.8 tok/s | 26.2 wall tok/s (26.71s) |
+
 ---
 
 ## What V1k Actually Does Under the Hood (allegedly)
@@ -49,13 +49,14 @@ Note: single card 16gb V100 is underperforming; if you only have a single 16gb V
   - 50% fewer `__dp4a` instructions in `Q4_K` MoE kernels, register-unpacked multi-token `Q5_1`/`Q8_0` decode, FP16 Tensor-Core router & QSA indexer GEMMs, and single-pass FP16 WMMA + 2-pass BF16 radix QSA selection.
 - **Single-GPU (`1x V100-32GB` & `1x V100-16GB`) Support:**
   - Native `V1K_GPUS=1` build with zero PCIe ring overhead and pool-safe RAM expert spilling.
-  - Double-buffered multi-chunk sub-batch VRAM staging (`V1K_PF_SUBBATCH=1`) so un-staged RAM experts don't thrash PCIe during prefill.
-  - Host-RAM KV streaming (`V1K_KV_RAM=1`) via UVA-mapped pinned host memory (0 MiB VRAM for KV cache) so 128k+ context fits on a 16 GB V100.
+  - Hybrid CPU+GPU MoE decode (`cpu_moe.hpp` with pure 256-bit AVX2 multi-token `Q4_K`, 2-row fused `Q5_1`, 2-block unrolled `Q8_0`, Dekker lock-free spin dispatch, and `FNX_CPU_GPU_SPLIT=15` parallel PCIe UVA offloading) plus full VRAM INT8 KV cache (`331k` positions inside `16,384 MiB` via dynamic arena lending and idle-slot reclamation).
+  - Double-buffered multi-chunk sub-batch VRAM staging (`V1K_PF_SUBBATCH=1`, `2048x8` chunks, coalesced contiguous DMA) so un-staged RAM experts don't thrash PCIe during prefill.
+  - Optional host-RAM KV streaming (`V1K_KV_RAM=1`) via UVA-mapped pinned host memory for extreme context budgets.
   - Direct NVMe n-gram streaming (`V1K_NGRAM=disk`, `O_DIRECT`) so the 29.5 GB n-gram table doesn't eat your system RAM on single-card rigs.
-- **Multi-Agent Concurrency (`BGEN`):**
-  - Up to 4 simultaneous decoding slots on GPU with 3-turn boundary checkpointing and sub-second live prefix cloning (clone 64k-128k shared context across subagents in ~200 ms instead of re-prefilling).
+- **Concurrent Multi-Slot Decoding (`BGEN`):**
+  - Up to 4 simultaneous decoding slots on GPU with 3-turn boundary checkpointing and parked host-RAM conversation caching.
 - **Monitor UI (`/`):**
-  - Live per-GPU VRAM, clocks, temps, power, utilization, a **Conversation Cache** panel (live GPU prefix slots + parked RAM cache usage + recent parked/root/clone events), and request history.
+  - Live per-GPU VRAM, clocks, temps, power, utilization, a **Conversation Cache** panel (live GPU prefix slots + parked RAM cache usage + recent cache events), and request history.
 
 ---
 

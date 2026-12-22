@@ -319,9 +319,10 @@ struct Up {
                                  [&](int a, int b) { return (*arena_score)[(size_t) a] < (*arena_score)[(size_t) b]; });
             for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
             ec.n[p] = (int) owner.size() - ec.s0[p];
-            if (ec.n[p] < 2 * MAXT * TOPK)
+            const int min_slots = ((NCARD == 1) && (env_int("FNX_CPU_DECODE", 0) != 0)) ? 1 : (2 * MAXT * TOPK);
+            if (ec.n[p] < min_slots)
                 throw std::runtime_error("expert cache: pool " + std::to_string(p) + " has " + std::to_string(ec.n[p]) + " slots, a window needs " +
-                                         std::to_string(2 * MAXT * TOPK) + " (fewer experts in RAM)");
+                                         std::to_string(min_slots) + " (fewer experts in RAM)");
             ec.dn_off[p] = sizes[(size_t) p].first;
             ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
             if (p == ec.arena_pool) continue;
@@ -1606,7 +1607,7 @@ void Model::choose_residency() {
         }
         std::vector<int> pool_rem(psizes.size(), 0);
         for (int l = 0; l < NL; ++l) pool_rem[(size_t) lpool[(size_t) l]] += NEXP;
-        const int min_pool_slots = 2 * MAXT * TOPK;
+        const int min_pool_slots = ((NCARD == 1) && (env_int("FNX_CPU_DECODE", 0) != 0)) ? 1 : (2 * MAXT * TOPK);
 
         std::vector<int> order((size_t) NL * NEXP);
         for (int i = 0; i < NL * NEXP; ++i) order[(size_t) i] = i;

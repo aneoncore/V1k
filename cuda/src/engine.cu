@@ -392,7 +392,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             arena_cap_ = INT32_MAX;
             for (int c = 0; c < NCARD; ++c) {
                 const ExpertCache& ec = m.cards[c].ec;
-                const int p = ec.arena_pool, keep = 2 * MAXT * TOPK;
+                const int p = ec.arena_pool, keep = ((NCARD == 1) && (env_int("FNX_CPU_DECODE", 0) != 0)) ? 1 : (2 * MAXT * TOPK);
                 const size_t page = kvp_page(c) * sizeof(uint16_t);
                 const size_t room = (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
                 arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
@@ -634,7 +634,8 @@ void Engine::arena_set(int w) {
         ck(cudaSetDevice(b.dev), "set");
         ck(cudaDeviceSynchronize(), "arena: cards idle");
         const int from = arena_slots_for(c, arena_w_), to = arena_slots_for(c, w);
-        if (to > ec.n[ec.arena_pool] - 2 * MAXT * TOPK) throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few slots");
+        const int keep = ((NCARD == 1) && (env_int("FNX_CPU_DECODE", 0) != 0)) ? 1 : (2 * MAXT * TOPK);
+        if (to > ec.n[ec.arena_pool] - keep) throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few slots");
         arena_slots(ec, from, to, b.st);
         ck(cudaStreamSynchronize(b.st), "arena: slots");
         if (to < from) arena_refill(c, from, to);
@@ -1058,14 +1059,46 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         // Hybrid AVX-512/AVX-2 CPU+GPU decode: GPU computes VRAM-resident experts + shared expert,
         // while 16-thread CPU pool computes RAM-resident misses in parallel (zero 3MB PCIe transfers!).
         const int l = lyr;
+        static const bool prof_dec = (env_int("FNX_CPU_PROF", 0) != 0);
+        const auto tp0 = prof_dec ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         ck(cudaMemcpyAsync(b.h_dec_topi, b.topi, (size_t) P * sizeof(int), cudaMemcpyDeviceToHost, b.st), "dec d2h topi");
         ck(cudaMemcpyAsync(b.h_dec_mixed, b.mixed, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToHost, b.st), "dec d2h mixed");
-        ck(cudaMemcpyAsync(b.h_dec_slot, w.ec.slot_of + (size_t) l * NEXP, (size_t) NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "dec d2h slot");
         ck(cudaStreamSynchronize(b.st), "dec sync");
+        const auto tp1 = prof_dec ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const int* slot_row = w.ec_slot0.data() + (size_t) l * NEXP;
+        const int ap = w.ec.arena_pool;
+        const int lent_a = (ap >= 0 && arena_cap_) ? arena_slots_for(0, arena_w_) : 0;
+        const int cut_a = (ap >= 0) ? (w.ec.s0[ap] + lent_a) : 0;
+        const bool in_ap = (w.ec.pool_of[l] == ap);
+        static const int gpu_split_pct = (int) std::max<long long>(0, std::min<long long>(100, env_int("FNX_CPU_GPU_SPLIT", 15)));
         uint8_t is_gpu[NEXP];
         int exp_job[NEXP];
         int nj = 0;
-        for (int e = 0; e < NEXP; ++e) { is_gpu[e] = (b.h_dec_slot[e] >= 0) ? 1 : 0; exp_job[e] = -1; }
+        for (int e = 0; e < NEXP; ++e) {
+            const int sl_e = slot_row[e];
+            is_gpu[e] = (sl_e >= 0 && (!in_ap || sl_e >= cut_a)) ? 1 : 0;
+            exp_job[e] = -1;
+        }
+        // Hybrid CPU+GPU miss split: route gpu_split_pct% of unique RAM misses (highest token-count first!)
+        // to the V100 over PCIe (via already-mapped UVA ec_host_gu/dn) in parallel with the CPU AVX-512 pool on DDR4!
+        if (gpu_split_pct > 0) {
+            int ram_uniq[MAXT * TOPK];
+            int ram_cnt[NEXP] = {};
+            int n_ram_u = 0;
+            for (int p = 0; p < P; ++p) {
+                const int e = b.h_dec_topi[p];
+                if (!is_gpu[e]) {
+                    if (ram_cnt[e] == 0) ram_uniq[n_ram_u++] = e;
+                    ++ram_cnt[e];
+                }
+            }
+            // Send highest-m (multi-token) experts to GPU first: GPU loads weight once for all m tokens!
+            if (T > 1 && n_ram_u > 1) {
+                std::sort(ram_uniq, ram_uniq + n_ram_u, [&](int a, int b) { return ram_cnt[a] > ram_cnt[b]; });
+            }
+            const int to_gpu = (n_ram_u * gpu_split_pct + 50) / 100;
+            for (int i = 0; i < to_gpu; ++i) is_gpu[ram_uniq[i]] = 1;
+        }
         for (int p = 0; p < P; ++p) {
             const int e = b.h_dec_topi[p];
             if (!is_gpu[e]) continue;
@@ -1091,16 +1124,35 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
         else if (nj > 0) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
         if (nj > 0) moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+        const auto tp2 = prof_dec ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Compute missed RAM experts on CPU in parallel with GPU!
         const int n_cpu = cpu_moe_pool().run_layer(
             b.h_dec_mixed, b.h_dec_topi, is_gpu,
             w.ec_host_gu.data() + (size_t) l * NEXP, w.ec_host_dn.data() + (size_t) l * NEXP,
             L.gu_e.type, L.gu_e.row_bytes, L.down_e.type, L.down_e.row_bytes,
             T, ffs, b.h_dec_part, b.h_dec_idx);
+        const auto tp3 = prof_dec ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (n_cpu > 0) {
             ck(cudaMemcpyAsync(b.d_dec_idx, b.h_dec_idx, (size_t) n_cpu * sizeof(int), cudaMemcpyHostToDevice, b.st), "dec h2d idx");
             ck(cudaMemcpyAsync(b.d_dec_part, b.h_dec_part, (size_t) n_cpu * N * sizeof(float), cudaMemcpyHostToDevice, b.st), "dec h2d part");
             k_dec_scatter_part<<<dim3((N + 255) / 256, n_cpu), 256, 0, b.st>>>(b.d_dec_part, b.d_dec_idx, n_cpu, b.part);
+        }
+        if (prof_dec) {
+            static double s_sync = 0, s_prep = 0, s_cpu = 0;
+            static long long s_calls = 0;
+            static auto s_last = std::chrono::steady_clock::now();
+            s_sync += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+            s_prep += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+            s_cpu  += std::chrono::duration<double, std::milli>(tp3 - tp2).count();
+            if (++s_calls % 480 == 0) {
+                const auto now = std::chrono::steady_clock::now();
+                const double wall_10 = std::chrono::duration<double, std::milli>(now - s_last).count();
+                s_last = now;
+                std::fprintf(stderr, "step_prof(avg 10 steps): wall=%.1fms | sync_48L=%.1fms | prep_48L=%.1fms | cpu_48L=%.1fms | other=%.1fms (nj=%d n_cpu=%d T=%d)\n",
+                             wall_10 / 10.0, s_sync / 10.0, s_prep / 10.0, s_cpu / 10.0,
+                             (wall_10 - s_sync - s_prep - s_cpu) / 10.0, nj, n_cpu, T);
+                s_sync = s_prep = s_cpu = 0;
+            }
         }
     } else {
         if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);

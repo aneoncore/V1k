@@ -21,7 +21,7 @@ constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools)
 constexpr int ROLE_SYSTEM = 8678, ROLE_DEVELOPER = 33259;
 // a parked first message carries checkpoints this far apart inside it: a prompt whose first message changes near its
 // end (pi's system prompt ends with the AGENTS.md files) starts from the last one before the change
-constexpr size_t ROOT_STEP = 12288;
+constexpr size_t ROOT_STEP = (NCARD == 1) ? 32768 : 12288;
 // a live conversation cut back by at least this many tokens is parked first, however much the new prompt shares
 constexpr size_t DROP_PARK_MIN = 2048;
 constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
@@ -227,22 +227,23 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
     std::vector<size_t> cps;
     if (caching) {
+        const int max_turn_ckpts = (NCARD == 1) ? 2 : 3;
         int found = 0;
         for (size_t i = body; i-- > at + 1;)
             if (prompt[i] == turn_) {
                 cps.push_back(i);
-                if (++found >= 3) break;
+                if (++found >= max_turn_ckpts) break;
             }
         if (hints.keep > (int) at && (size_t) hints.keep < body) cps.push_back((size_t) hints.keep);
     }
     size_t root = 0;
-    if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))
+    if (caching && NCARD > 1 && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))
         for (size_t i = 1; i < body; ++i)
             if (prompt[i] == turn_) {
                 if (i >= ROOT_MIN) {
                     root = i;
                     cps.push_back(i);
-                    for (size_t k = ROOT_STEP; k < root; k += ROOT_STEP) cps.push_back(k);
+                    for (size_t k = ROOT_STEP; k + 8192 < root; k += ROOT_STEP) cps.push_back(k);
                 }
                 break;
             }

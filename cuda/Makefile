@@ -41,6 +41,7 @@ NVFLAGS := -DFNX_DIR='"$(abspath $(CURDIR)/..)"' \
            -DFNX_27B=0 \
            -O3 --use_fast_math -std=c++17 \
            -arch=sm_$(ARCH) -ccbin $(HOST_CXX) \
+           -Xcompiler -march=native \
            -Wno-deprecated-gpu-targets \
            -I$(GG)/src/ggml-cuda -I$(GG)/src -I$(GG)/include \
            --expt-relaxed-constexpr

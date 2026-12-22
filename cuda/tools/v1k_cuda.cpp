@@ -392,7 +392,11 @@ constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
 // the slots go back to the experts; the upkeep runs at most this often
+#if FNX_NCARD == 1
+constexpr std::chrono::seconds IDLE_PARK{8}, UPKEEP{2};
+#else
 constexpr std::chrono::seconds IDLE_PARK{120}, UPKEEP{5};
+#endif
 
 struct Server {
     Args a;
@@ -415,6 +419,25 @@ struct Server {
     // free pool pages until `need` are free: the idle lanes' conversations to host memory, least recently used first
     // (never slot `keep`'s); false when the idle lanes do not hold enough
     bool make_room(int need, int keep) {
+#if FNX_NCARD == 1
+        // On 1-GPU with lent VRAM experts, if we need to evict any idle lane for a new large prompt,
+        // park all idle lanes first and reclaim lent expert slots so the new prompt packs from page 0.
+        bool lent = false;
+        for (int v : e.arena_lent()) lent = lent || v > 0;
+        if (lent && (e.free_pages() < need || need > 64)) {
+            const int was = e.lane();
+            bool parked_any = false;
+            for (int i = 0; i < (int) slots.size(); ++i) {
+                const Slot& s = slots[(size_t) i];
+                if (i == keep || i == reading || s.decoding || s.paused || s.lane < 0 || e.lane_pages(s.lane) == 0) continue;
+                std::fprintf(stderr, "v1k: K/V pool short (%d pages free, %d wanted): slot %d's conversation parked\n", e.free_pages(), need, i);
+                slots[(size_t) i].sess->park();
+                parked_any = true;
+            }
+            e.use_lane(was);
+            if (parked_any) e.arena_reclaim(0.0);
+        }
+#endif
         while (e.free_pages() < need) {
             int k = -1;
             for (int i = 0; i < (int) slots.size(); ++i) {
@@ -450,7 +473,11 @@ struct Server {
             s.sess->park();
         }
         e.use_lane(was);
+#if FNX_NCARD == 1
+        e.arena_reclaim(5.0);
+#else
         e.arena_reclaim();
+#endif
     }
 
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
