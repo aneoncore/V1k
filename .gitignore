@@ -1,0 +1,8 @@
+/target/
+/v1k.log
+/lib/
+/data/
+/third_party/
+/cuda/build/
+/cuda/bin/
+*.kate-swp

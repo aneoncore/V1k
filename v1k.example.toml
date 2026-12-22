@@ -1,0 +1,74 @@
+[server]
+host = "0.0.0.0"
+port = 8084
+api_key = "local"
+default_profile = "qfn-3x32"
+history_limit = 100
+
+# Example 1: 3x Tesla V100-PCIE-32GB (96 GiB HBM2, 262k context, 4 concurrent slots)
+[profiles.qfn-3x32]
+display_name = "Qwen3.8-Flash-Next UD-Q4_K_XL (3x V100-32GB)"
+aliases = ["qfn-q4", "qfn"]
+backend = "sfnx"
+engine_exe = "/path/to/v1k/cuda/bin/v1k-cuda"
+engine_cwd = "/path/to/v1k"
+tokenizer_dir = "/path/to/v1k/data/tokenizer"
+tokenizer_kind = "qwen_bpe"
+max_context = 262144
+batch_slots = 4
+gpus = [0, 1, 2]
+args = [
+    "--native", "/path/to/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "--mtp", "/path/to/v1k/data/mtp-rt",
+    "--draft-vocab", "/path/to/v1k/data/draft_vocab_en.bin",
+    "--max-context", "262144",
+    "--spec", "6",
+    "--lookup", "15",
+    "--conversation-cache-mib", "16384",
+    "--batch", "4",
+]
+[profiles.qfn-3x32.env]
+V1K_EXPERT_RAM_GIB = "0"
+V1K_PF_ROWS = "4096"
+V1K_ARENA_RESERVE_MIB = "384"
+LD_LIBRARY_PATH = "/usr/local/cuda/lib64:/path/to/v1k/lib"
+
+[profiles.qfn-3x32.sampling]
+temperature = 0.6
+top_p = 0.95
+presence_penalty = 1.0
+
+# Example 2: 1x Tesla V100-16GB (Host-RAM KV Streaming + NVMe Direct N-Gram, 163k context)
+[profiles.qfn-1x16]
+display_name = "Qwen3.8-Flash-Next UD-Q4_K_XL (1x V100-16GB)"
+aliases = ["qfn-1x16"]
+backend = "sfnx"
+engine_exe = "/path/to/v1k/cuda/bin/v1k-cuda-1g"
+engine_cwd = "/path/to/v1k"
+tokenizer_dir = "/path/to/v1k/data/tokenizer"
+tokenizer_kind = "qwen_bpe"
+max_context = 163840
+batch_slots = 2
+gpus = [0]
+args = [
+    "--native", "/path/to/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "--mtp", "/path/to/v1k/data/mtp-rt",
+    "--draft-vocab", "/path/to/v1k/data/draft_vocab_en.bin",
+    "--max-context", "163840",
+    "--spec", "6",
+    "--lookup", "15",
+    "--conversation-cache-mib", "16384",
+    "--batch", "2",
+]
+[profiles.qfn-1x16.env]
+V1K_KV_RAM = "1"
+V1K_NGRAM = "disk"
+V1K_EXPERT_RAM_GIB = "62"
+V1K_PF_ROWS = "2048"
+V1K_ARENA_RESERVE_MIB = "384"
+LD_LIBRARY_PATH = "/usr/local/cuda/lib64:/path/to/v1k/lib"
+
+[profiles.qfn-1x16.sampling]
+temperature = 0.6
+top_p = 0.95
+presence_penalty = 1.0

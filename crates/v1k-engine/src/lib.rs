@@ -1,0 +1,194 @@
+pub mod backend;
+pub mod vision;
+
+use anyhow::{bail, Result};
+use parking_lot::RwLock;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tracing::info;
+use v1k_core::{ModelProfile, PrefillProgress, RequestRecord, SamplingParams, V1kConfig};
+use v1k_tokenizer::V1kTokenizer;
+
+pub use backend::{CudaEngine, DoneStats, EngineEvent};
+pub use vision::VisionEncoder;
+
+pub struct LoadedModel {
+    pub profile_id: String,
+    pub profile: ModelProfile,
+    pub tokenizer: Arc<V1kTokenizer>,
+    pub engine: Arc<CudaEngine>,
+    pub vision: Option<Arc<VisionEncoder>>,
+}
+
+pub struct EngineManager {
+    pub config: V1kConfig,
+    loaded: RwLock<Option<Arc<LoadedModel>>>,
+    load_lock: AsyncMutex<()>,
+    status_msg: RwLock<String>,
+    progress: Arc<RwLock<Option<PrefillProgress>>>,
+    active_requests: Arc<RwLock<usize>>,
+    history: RwLock<VecDeque<RequestRecord>>,
+}
+
+impl EngineManager {
+    pub fn new(config: V1kConfig) -> Self {
+        Self {
+            config,
+            loaded: RwLock::new(None),
+            load_lock: AsyncMutex::new(()),
+            status_msg: RwLock::new("initializing".to_string()),
+            progress: Arc::new(RwLock::new(None)),
+            active_requests: Arc::new(RwLock::new(0)),
+            history: RwLock::new(VecDeque::with_capacity(128)),
+        }
+    }
+
+    pub async fn load_profile(&self, name: &str) -> Result<Arc<LoadedModel>> {
+        let _guard = self.load_lock.lock().await;
+        let (pid, profile) = self
+            .config
+            .resolve_profile(name)
+            .ok_or_else(|| anyhow::anyhow!("unknown V1k profile '{}'", name))?;
+        let pid = pid.to_string();
+        let profile = profile.clone();
+
+        // Shut down previous engine cleanly so VRAM is 100% freed before starting the next
+        let prev = self.loaded.write().take();
+        if let Some(old) = prev {
+            *self.status_msg.write() = format!("unloading {}", old.profile_id);
+            old.engine.shutdown().await;
+            drop(old);
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        }
+
+        *self.status_msg.write() = format!("loading tokenizer for {}", pid);
+        let tok_dir = profile.tokenizer_dir.clone();
+        let tok_kind = profile.tokenizer_kind.clone();
+        let tokenizer = tokio::task::spawn_blocking(move || V1kTokenizer::load(&tok_kind, &tok_dir))
+            .await??;
+        let tokenizer = Arc::new(tokenizer);
+
+        let vision = if let Some(vcfg) = &profile.vision {
+            *self.status_msg.write() = format!("starting vision encoder for {}", pid);
+            let ld = profile.env.get("LD_LIBRARY_PATH").map(|s| s.as_str());
+            match VisionEncoder::start(vcfg, ld).await {
+                Ok(v) => Some(Arc::new(v)),
+                Err(e) => {
+                    tracing::warn!("vision encoder failed to start ({}); continuing text-only", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        *self.status_msg.write() = format!("loading CUDA weights for {} onto V100s", pid);
+        let engine = Arc::new(
+            CudaEngine::start(&profile, self.progress.clone(), self.active_requests.clone()).await?,
+        );
+
+        let lm = Arc::new(LoadedModel {
+            profile_id: pid.clone(),
+            profile,
+            tokenizer,
+            engine,
+            vision,
+        });
+        *self.loaded.write() = Some(lm.clone());
+        *self.status_msg.write() = format!("ready ({})", pid);
+        info!("v1k: profile '{}' is live and ready", pid);
+        Ok(lm)
+    }
+
+    pub fn current(&self) -> Option<Arc<LoadedModel>> {
+        self.loaded.read().clone()
+    }
+
+    pub fn status_message(&self) -> String {
+        self.status_msg.read().clone()
+    }
+
+    pub fn prefill_progress(&self) -> Option<PrefillProgress> {
+        self.progress.read().clone()
+    }
+
+    pub fn active_requests(&self) -> usize {
+        *self.active_requests.read()
+    }
+
+    pub fn record_request(&self, rec: RequestRecord) {
+        let mut h = self.history.write();
+        h.push_front(rec);
+        while h.len() > self.config.server.history_limit {
+            h.pop_back();
+        }
+    }
+
+    pub fn conversation_cache(&self) -> v1k_core::ConversationCacheInfo {
+        self.current()
+            .map(|c| c.engine.cache_snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn recent_requests(&self) -> Vec<RequestRecord> {
+        self.history.read().iter().cloned().collect()
+    }
+
+    pub async fn generate(
+        &self,
+        prompt_ids: &[u32],
+        max_new: usize,
+        sampling: &SamplingParams,
+        image_sources: &[String],
+        tx: mpsc::UnboundedSender<EngineEvent>,
+        cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<()> {
+        let lm = self
+            .current()
+            .ok_or_else(|| anyhow::anyhow!("engine is loading; try again in a moment"))?;
+
+        // Encode any images via VisionEncoder and expand <|image_pad|> tokens
+        let mut final_ids = prompt_ids.to_vec();
+        let mut emb_paths: Vec<PathBuf> = Vec::new();
+        if !image_sources.is_empty() {
+            let Some(vision) = &lm.vision else {
+                bail!("this profile does not have a vision encoder loaded");
+            };
+            let Some(pad_id) = lm.tokenizer.image_pad_id() else {
+                bail!("tokenizer has no <|image_pad|> token");
+            };
+            let mut counts = Vec::with_capacity(image_sources.len());
+            for src in image_sources {
+                let (path, n_tok) = vision.encode_source(src).await?;
+                emb_paths.push(path);
+                counts.push(n_tok);
+            }
+            // Replace each single <|image_pad|> placeholder with n_tok copies of pad_id
+            let mut expanded = Vec::with_capacity(final_ids.len() + counts.iter().sum::<usize>());
+            let mut img_idx = 0;
+            for &id in &final_ids {
+                if id == pad_id && img_idx < counts.len() {
+                    for _ in 0..counts[img_idx] {
+                        expanded.push(pad_id);
+                    }
+                    img_idx += 1;
+                } else {
+                    expanded.push(id);
+                }
+            }
+            final_ids = expanded;
+        }
+
+        let merged = sampling.merge_defaults(&lm.profile.sampling);
+        let emb_slice = if emb_paths.is_empty() {
+            None
+        } else {
+            Some(emb_paths.as_slice())
+        };
+        lm.engine
+            .generate(&final_ids, max_new, &merged, emb_slice, tx, cancel_rx)
+            .await
+    }
+}

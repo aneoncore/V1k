@@ -1,0 +1,11 @@
+[package]
+name = "v1k-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+tokio.workspace = true
