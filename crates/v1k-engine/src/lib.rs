@@ -133,6 +133,15 @@ impl EngineManager {
         self.loaded.read().clone()
     }
 
+    pub async fn shutdown(&self) {
+        let prev = self.loaded.write().take();
+        if let Some(old) = prev {
+            info!("v1k: shutting down engine cleanly ({})", old.profile_id);
+            old.engine.shutdown().await;
+            drop(old);
+        }
+    }
+
     pub fn status_message(&self) -> String {
         self.status_msg.read().clone()
     }

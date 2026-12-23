@@ -41,14 +41,38 @@ pub fn build_router(manager: Arc<EngineManager>) -> Router {
         .with_state(state)
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    info!("V1k server received shutdown signal; draining and releasing GPUs...");
+}
+
 pub async fn serve(manager: Arc<EngineManager>) -> Result<()> {
     let host = manager.config.server.host.clone();
     let port = manager.config.server.port;
     let addr = format!("{}:{}", host, port);
+    let mgr_for_shutdown = manager.clone();
     let app = build_router(manager);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!("V1k server listening on http://{}/ (OpenAI /v1/chat/completions, Messages API /v1/messages)", addr);
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    mgr_for_shutdown.shutdown().await;
+    info!("V1k server stopped cleanly.");
     Ok(())
 }
 
