@@ -1,11 +1,12 @@
 use anyhow::{bail, Context, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
@@ -80,6 +81,7 @@ pub struct CudaEngine {
     pub batch_slots: usize,
     mode: EngineMode,
     progress: Arc<RwLock<Option<PrefillProgress>>>,
+    decode_tokens: Arc<SyncMutex<VecDeque<Instant>>>,
     active_requests: Arc<RwLock<usize>>,
     cache_stats: Arc<RwLock<ConversationCacheInfo>>,
 }
@@ -88,6 +90,7 @@ impl CudaEngine {
     pub async fn start(
         profile: &ModelProfile,
         progress: Arc<RwLock<Option<PrefillProgress>>>,
+        decode_tokens: Arc<SyncMutex<VecDeque<Instant>>>,
         active_requests: Arc<RwLock<usize>>,
     ) -> Result<Self> {
         let mut cmd = Command::new(&profile.engine_exe);
@@ -233,10 +236,11 @@ impl CudaEngine {
             }));
             // Dedicated stdout demultiplexer task: routes BT/BDONE concurrently to all active slots
             let prog_clone = progress.clone();
+            let dec_clone = decode_tokens.clone();
             let stdin_reader = stdin_arc.clone();
             let state_reader = state.clone();
             let reader_handle = tokio::spawn(async move {
-                batch_reader_loop(reader, stdin_reader, state_reader, prog_clone).await;
+                batch_reader_loop(reader, stdin_reader, state_reader, prog_clone, dec_clone).await;
             });
             let rt = Arc::new(BatchRuntime {
                 batch_slots,
@@ -253,6 +257,7 @@ impl CudaEngine {
                 batch_slots,
                 mode: EngineMode::Batch(rt),
                 progress,
+                decode_tokens,
                 active_requests,
                 cache_stats,
             })
@@ -267,6 +272,7 @@ impl CudaEngine {
                     stdout: reader,
                 })),
                 progress,
+                decode_tokens,
                 active_requests,
                 cache_stats,
             })
@@ -516,6 +522,7 @@ impl CudaEngine {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("T ") {
                 if let Ok(tok) = rest.parse::<u32>() {
+                    self.decode_tokens.lock().push_back(Instant::now());
                     if tx.send(EngineEvent::Token(tok)).is_err() && !stopped {
                         stopped = true;
                         if self.can_stop {
@@ -599,6 +606,7 @@ async fn batch_reader_loop(
     stdin: Arc<Mutex<ChildStdin>>,
     state: Arc<RwLock<BatchState>>,
     progress: Arc<RwLock<Option<PrefillProgress>>>,
+    decode_tokens: Arc<SyncMutex<VecDeque<Instant>>>,
 ) {
     let mut line = String::new();
     loop {
@@ -619,6 +627,7 @@ async fn batch_reader_loop(
             let mut it = rest.split_whitespace();
             if let (Some(s_str), Some(t_str)) = (it.next(), it.next()) {
                 if let (Ok(slot), Ok(tok)) = (s_str.parse::<usize>(), t_str.parse::<u32>()) {
+                    decode_tokens.lock().push_back(Instant::now());
                     let dropped = {
                         let st = state.read();
                         if let Some(sl) = st.slots.get(&slot) {
@@ -675,6 +684,7 @@ async fn batch_reader_loop(
             }
         } else if let Some(rest) = trimmed.strip_prefix("T ") {
             if let Ok(tok) = rest.parse::<u32>() {
+                decode_tokens.lock().push_back(Instant::now());
                 let st = state.read();
                 if let Some(slot) = st.admitting_slot {
                     if let Some(sl) = st.slots.get(&slot) {

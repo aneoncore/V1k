@@ -113,6 +113,7 @@ async fn api_status(State(st): State<AppState>) -> impl IntoResponse {
         "max_context": cur.as_ref().map(|c| c.engine.max_context),
         "active_requests": st.manager.active_requests(),
         "prefill": st.manager.prefill_progress(),
+        "decode": st.manager.decode_progress(),
         "profiles": profiles,
         "gpus": gpus,
         "conversation_cache": st.manager.conversation_cache(),

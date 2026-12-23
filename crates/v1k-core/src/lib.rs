@@ -289,6 +289,14 @@ pub struct PrefillProgress {
     pub tok_s: f64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DecodeProgress {
+    pub active: bool,
+    pub tokens: usize,
+    pub tok_s: f64,
+    pub active_slots: usize,
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotCacheInfo {

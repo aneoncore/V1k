@@ -27,6 +27,15 @@ pub const MONITOR_HTML: &str = r#"<!doctype html>
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
   th { color:var(--muted); font-weight:600; font-size:0.78rem; text-transform:uppercase; }
   .ok { color:var(--accent); } .warn { color:var(--amber); } .cyan { color:var(--cyan); }
+  .speed-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin-bottom:16px; }
+  .speed-card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px 18px; }
+  .speed-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:6px; }
+  .speed-num { font-size:2.0rem; font-weight:800; font-variant-numeric:tabular-nums; letter-spacing:-0.02em; line-height:1.15; }
+  .speed-unit { font-size:0.95rem; font-weight:600; color:var(--muted); margin-left:6px; }
+  .speed-sub { font-size:0.84rem; color:var(--muted); margin-top:6px; font-variant-numeric:tabular-nums; }
+  .badge { padding:2px 8px; border-radius:999px; font-size:0.72rem; font-weight:700; letter-spacing:0.05em; background:#1a2433; border:1px solid var(--border); color:var(--muted); }
+  .badge-live-pp { color:var(--cyan); border-color:#1e4d6b; background:#0e2536; }
+  .badge-live-dec { color:var(--accent); border-color:#1c5132; background:#0e281a; }
 </style>
 </head>
 <body>
@@ -39,8 +48,8 @@ pub const MONITOR_HTML: &str = r#"<!doctype html>
 </header>
 
 <div class="card" style="margin-bottom:16px">
-  <h2>Engine Control &amp; Live Prefill</h2>
-  <div class="controls" style="margin-bottom:10px">
+  <h2>Engine Control</h2>
+  <div class="controls">
     <span style="color:var(--muted);font-size:0.88rem">Active Model: <strong id="active-model" style="color:var(--text)">-</strong></span>
     <span style="color:var(--muted);font-size:0.88rem">Context: <strong id="max-ctx" class="cyan">-</strong></span>
     <span style="color:var(--muted);font-size:0.88rem">Active Requests: <strong id="active-reqs" class="ok">0</strong></span>
@@ -49,12 +58,25 @@ pub const MONITOR_HTML: &str = r#"<!doctype html>
       <button onclick="switchProfile()">Load Profile</button>
     </div>
   </div>
-  <div id="prefill-box" style="display:none;margin-top:10px">
-    <div class="row">
-      <span class="cyan">Prefilling prompt...</span>
-      <span class="val" id="prefill-text">0 / 0 tok (0 tok/s)</span>
+</div>
+
+<div class="speed-grid">
+  <div class="speed-card">
+    <div class="speed-head">
+      <h2 style="margin-bottom:0">Prefill Speed</h2>
+      <span class="badge" id="pp-badge">IDLE</span>
     </div>
-    <div class="bar-bg"><div class="bar-fill" id="prefill-bar" style="width:0%"></div></div>
+    <div class="speed-num cyan"><span id="pp-val">-</span><span class="speed-unit">tok/s</span></div>
+    <div class="bar-bg" style="margin:8px 0 4px"><div class="bar-fill" id="prefill-bar" style="width:0%"></div></div>
+    <div class="speed-sub" id="prefill-text">Waiting for prompt...</div>
+  </div>
+  <div class="speed-card">
+    <div class="speed-head">
+      <h2 style="margin-bottom:0">Decode Speed</h2>
+      <span class="badge" id="dec-badge">IDLE</span>
+    </div>
+    <div class="speed-num ok"><span id="dec-val">-</span><span class="speed-unit">tok/s</span></div>
+    <div class="speed-sub" id="decode-text" style="margin-top:16px">Waiting for generation...</div>
   </div>
 </div>
 
@@ -112,15 +134,51 @@ async function poll() {
       profilesLoaded = true;
     }
 
-    const pbox = document.getElementById('prefill-box');
+    const lastReq = (d.recent_requests && d.recent_requests.length) ? d.recent_requests[0] : null;
+    const ppBadge = document.getElementById('pp-badge');
+    const ppVal = document.getElementById('pp-val');
+    const ppBar = document.getElementById('prefill-bar');
+    const ppText = document.getElementById('prefill-text');
     if (d.prefill && d.prefill.total > 0) {
-      pbox.style.display = 'block';
       const pct = Math.min(100, (d.prefill.done / d.prefill.total) * 100);
-      document.getElementById('prefill-bar').style.width = pct.toFixed(1) + '%';
-      document.getElementById('prefill-text').textContent =
-        `${d.prefill.done.toLocaleString()} / ${d.prefill.total.toLocaleString()} tok (${Math.round(d.prefill.tok_s).toLocaleString()} tok/s)`;
+      ppBadge.textContent = 'LIVE';
+      ppBadge.className = 'badge badge-live-pp';
+      ppVal.textContent = d.prefill.tok_s > 0 ? Math.round(d.prefill.tok_s).toLocaleString() : '...';
+      ppBar.style.width = pct.toFixed(1) + '%';
+      ppText.textContent = `${d.prefill.done.toLocaleString()} / ${d.prefill.total.toLocaleString()} tok (${pct.toFixed(0)}%)`;
+    } else if (lastReq && lastReq.prefill_tok_s > 0) {
+      ppBadge.textContent = 'LAST';
+      ppBadge.className = 'badge';
+      ppVal.textContent = Math.round(lastReq.prefill_tok_s).toLocaleString();
+      ppBar.style.width = '100%';
+      ppText.textContent = `Last: ${lastReq.prompt_tokens.toLocaleString()} tok (${lastReq.reused_tokens.toLocaleString()} reused) in ${(lastReq.prefill_ms / 1000).toFixed(2)}s`;
     } else {
-      pbox.style.display = 'none';
+      ppBadge.textContent = 'IDLE';
+      ppBadge.className = 'badge';
+      ppVal.textContent = '-';
+      ppBar.style.width = '0%';
+      ppText.textContent = 'Waiting for prompt...';
+    }
+
+    const decBadge = document.getElementById('dec-badge');
+    const decVal = document.getElementById('dec-val');
+    const decText = document.getElementById('decode-text');
+    if (d.decode && d.decode.active && d.decode.tok_s > 0) {
+      decBadge.textContent = 'LIVE';
+      decBadge.className = 'badge badge-live-dec';
+      decVal.textContent = d.decode.tok_s.toFixed(1);
+      const slLabel = d.decode.active_slots === 1 ? '1 active slot' : `${d.decode.active_slots} active slots`;
+      decText.textContent = `${slLabel} · ${d.decode.tokens.toLocaleString()} tok in last 2s`;
+    } else if (lastReq && lastReq.decode_tok_s > 0) {
+      decBadge.textContent = 'LAST';
+      decBadge.className = 'badge';
+      decVal.textContent = lastReq.decode_tok_s.toFixed(1);
+      decText.textContent = `Last: ${lastReq.completion_tokens.toLocaleString()} tok in ${(lastReq.decode_ms / 1000).toFixed(2)}s`;
+    } else {
+      decBadge.textContent = 'IDLE';
+      decBadge.className = 'badge';
+      decVal.textContent = '-';
+      decText.textContent = 'Waiting for generation...';
     }
 
     const ggrid = document.getElementById('gpu-grid');
@@ -197,7 +255,7 @@ async function switchProfile() {
   poll();
 }
 poll();
-setInterval(poll, 1200);
+setInterval(poll, 500);
 </script>
 </body>
 </html>

@@ -2,13 +2,14 @@ pub mod backend;
 pub mod vision;
 
 use anyhow::{bail, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tracing::info;
-use v1k_core::{ModelProfile, PrefillProgress, RequestRecord, SamplingParams, V1kConfig};
+use v1k_core::{DecodeProgress, ModelProfile, PrefillProgress, RequestRecord, SamplingParams, V1kConfig};
 use v1k_tokenizer::V1kTokenizer;
 
 pub use backend::{CudaEngine, DoneStats, EngineEvent};
@@ -28,6 +29,7 @@ pub struct EngineManager {
     load_lock: AsyncMutex<()>,
     status_msg: RwLock<String>,
     progress: Arc<RwLock<Option<PrefillProgress>>>,
+    decode_tokens: Arc<SyncMutex<VecDeque<Instant>>>,
     active_requests: Arc<RwLock<usize>>,
     history: RwLock<VecDeque<RequestRecord>>,
 }
@@ -40,6 +42,7 @@ impl EngineManager {
             load_lock: AsyncMutex::new(()),
             status_msg: RwLock::new("initializing".to_string()),
             progress: Arc::new(RwLock::new(None)),
+            decode_tokens: Arc::new(SyncMutex::new(VecDeque::with_capacity(512))),
             active_requests: Arc::new(RwLock::new(0)),
             history: RwLock::new(VecDeque::with_capacity(128)),
         }
@@ -101,6 +104,7 @@ impl EngineManager {
         let engine = match CudaEngine::start(
             &profile,
             self.progress.clone(),
+            self.decode_tokens.clone(),
             self.active_requests.clone(),
         )
         .await
@@ -135,6 +139,43 @@ impl EngineManager {
 
     pub fn prefill_progress(&self) -> Option<PrefillProgress> {
         self.progress.read().clone()
+    }
+
+    pub fn decode_progress(&self) -> DecodeProgress {
+        let now = Instant::now();
+        let active_slots = *self.active_requests.read();
+        let mut q = self.decode_tokens.lock();
+        while let Some(&t) = q.front() {
+            if now.duration_since(t).as_secs_f64() > 2.0 {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        let tokens = q.len();
+        let recent = q
+            .back()
+            .map(|&t| now.duration_since(t).as_secs_f64() < 1.5)
+            .unwrap_or(false);
+        if active_slots == 0 || tokens == 0 || !recent {
+            return DecodeProgress {
+                active: false,
+                tokens: 0,
+                tok_s: 0.0,
+                active_slots,
+            };
+        }
+        let span = q
+            .front()
+            .map(|&t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(0.25)
+            .max(0.25);
+        DecodeProgress {
+            active: true,
+            tokens,
+            tok_s: tokens as f64 / span,
+            active_slots,
+        }
     }
 
     pub fn active_requests(&self) -> usize {
