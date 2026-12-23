@@ -348,11 +348,29 @@ async fn v1_chat_completions(
         }
     };
 
+    let max_avail = lm.engine.max_context.saturating_sub(prompt_ids.len().saturating_add(8));
+    if max_avail == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": format!(
+                        "This model's maximum context length is {} tokens, but your messages resulted in {} tokens.",
+                        lm.engine.max_context,
+                        prompt_ids.len()
+                    ),
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded"
+                }
+            })),
+        )
+            .into_response();
+    }
     let max_new = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(4096)
-        .min(lm.engine.max_context.saturating_sub(prompt_ids.len()).max(1));
+        .unwrap_or(32768)
+        .min(max_avail);
 
     let stop_seqs = parse_stop_seqs(req.stop.as_ref());
     let sampling = SamplingParams {
@@ -757,7 +775,25 @@ async fn v1_messages(
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
     let mgr_bg = st.manager.clone();
     let pids_bg = prompt_ids.clone();
-    let max_new = req.max_tokens.min(lm.engine.max_context.saturating_sub(prompt_ids.len()).max(1));
+    let max_avail = lm.engine.max_context.saturating_sub(prompt_ids.len().saturating_add(8));
+    if max_avail == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": format!(
+                        "This model's maximum context length is {} tokens, but your messages resulted in {} tokens.",
+                        lm.engine.max_context,
+                        prompt_ids.len()
+                    )
+                }
+            })),
+        )
+            .into_response();
+    }
+    let max_new = req.max_tokens.min(max_avail);
     tokio::spawn(async move {
         let _ = mgr_bg.generate(&pids_bg, max_new, &sampling, &images, tx, cancel_rx).await;
     });

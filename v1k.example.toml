@@ -106,3 +106,14 @@ LD_LIBRARY_PATH = "/usr/local/cuda/lib64:/path/to/v1k/lib"
 temperature = 0.6
 top_p = 0.95
 presence_penalty = 1.0
+
+# Optional: enable vision (mmproj) on any Qwen3.8-Flash-Next profile.
+# Note: v1k-vision passes --gpu when gpu = true and automatically falls back
+# to CPU if no CUDA-enabled vision backend is available.
+# [profiles.qfn-3x32.vision]
+# exe = "/path/to/v1k/cuda/bin/v1k-vision"
+# mmproj = "/path/to/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+# model = "/path/to/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+# cuda_device = 2
+# max_tokens = 1024
+# gpu = true

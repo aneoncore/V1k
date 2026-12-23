@@ -42,45 +42,74 @@ impl VisionEncoder {
         let dir = std::env::temp_dir().join(format!("v1k-vision-{}-{}", std::process::id(), seq));
         std::fs::create_dir_all(&dir)?;
 
-        let mut cmd = Command::new(&cfg.exe);
-        cmd.arg("--mmproj")
-            .arg(&cfg.mmproj)
-            .arg("--model")
-            .arg(&cfg.model)
-            .arg("--max-tokens")
-            .arg(cfg.max_tokens.to_string())
-            .current_dir(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
+        let try_spawn = |use_gpu: bool| -> Result<Child> {
+            let mut cmd = Command::new(&cfg.exe);
+            cmd.arg("--mmproj")
+                .arg(&cfg.mmproj)
+                .arg("--model")
+                .arg(&cfg.model)
+                .arg("--max-tokens")
+                .arg(cfg.max_tokens.to_string())
+                .current_dir(&dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true);
+            if use_gpu {
+                cmd.arg("--gpu");
+                cmd.env("CUDA_VISIBLE_DEVICES", cfg.cuda_device.to_string());
+            } else {
+                cmd.env("CUDA_VISIBLE_DEVICES", "");
+            }
+            if let Some(ld) = ld_library_path {
+                cmd.env("LD_LIBRARY_PATH", ld);
+            }
+            cmd.spawn()
+                .with_context(|| format!("failed to spawn vision encoder {}", cfg.exe))
+        };
 
-        if cfg.gpu {
-            cmd.env("CUDA_VISIBLE_DEVICES", cfg.cuda_device.to_string());
-        } else {
-            cmd.env("CUDA_VISIBLE_DEVICES", "");
-        }
-        if let Some(ld) = ld_library_path {
-            cmd.env("LD_LIBRARY_PATH", ld);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn vision encoder {}", cfg.exe))?;
-        let stdin = child.stdin.take().context("vision stdin missing")?;
-        let stdout = child.stdout.take().context("vision stdout missing")?;
+        let mut active_gpu = cfg.gpu;
+        let mut child = try_spawn(active_gpu)?;
+        let mut stdin = child.stdin.take().context("vision stdin missing")?;
+        let mut stdout = child.stdout.take().context("vision stdout missing")?;
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let n = tokio::time::timeout(VISION_READY_TIMEOUT, reader.read_line(&mut line))
             .await
             .context("timed out waiting for vision encoder READY")??;
-        if n == 0 {
+
+        let gpu_ready = n > 0 && line.starts_with("READY");
+        if !gpu_ready && active_gpu {
+            tracing::warn!(
+                "v1k-vision GPU start failed ({}); falling back to CPU",
+                if n == 0 { "exited before READY" } else { line.trim() }
+            );
+            let _ = child.kill().await;
+            active_gpu = false;
+            child = try_spawn(false)?;
+            stdin = child.stdin.take().context("vision stdin missing")?;
+            stdout = child.stdout.take().context("vision stdout missing")?;
+            reader = BufReader::new(stdout);
+            line.clear();
+            let n2 = tokio::time::timeout(VISION_READY_TIMEOUT, reader.read_line(&mut line))
+                .await
+                .context("timed out waiting for CPU vision encoder READY")??;
+            if n2 == 0 {
+                bail!("vision encoder exited before reporting READY");
+            }
+            if !line.starts_with("READY") {
+                bail!("vision encoder did not report READY: {}", line.trim());
+            }
+        } else if n == 0 {
             bail!("vision encoder exited before reporting READY");
-        }
-        if !line.starts_with("READY") {
+        } else if !line.starts_with("READY") {
             bail!("vision encoder did not report READY: {}", line.trim());
         }
-        info!("v1k-vision ready on cuda:{} ({})", cfg.cuda_device, line.trim());
+        if active_gpu {
+            info!("v1k-vision ready on cuda:{} ({})", cfg.cuda_device, line.trim());
+        } else {
+            info!("v1k-vision ready on CPU ({})", line.trim());
+        }
         Ok(Self {
             dir,
             inner: Mutex::new(VisionInner {
@@ -198,7 +227,8 @@ async fn load_image_bytes(source: &str) -> Result<Vec<u8>> {
         let (_, b64) = rest
             .split_once(',')
             .context("malformed data: URL for image")?;
-        return Ok(base64::engine::general_purpose::STANDARD.decode(b64.trim())?);
+        let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        return Ok(base64::engine::general_purpose::STANDARD.decode(cleaned)?);
     }
     if source.starts_with("http://") || source.starts_with("https://") {
         let resp = reqwest::get(source).await?.error_for_status()?;

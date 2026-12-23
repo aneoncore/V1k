@@ -49,22 +49,27 @@ pub fn render_content(content: &Value, images_out: &mut Vec<String>) -> String {
                         out.push_str(t);
                     }
                 } else if ty == "image_url" || ty == "image" || item.get("image_url").is_some() || item.get("image").is_some() {
-                    let src = item
+                    let src: Option<String> = item
                         .get("image_url")
                         .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str())))
                         .or_else(|| item.get("image").and_then(|v| v.as_str()))
+                        .map(|s| s.to_string())
                         .or_else(|| {
                             // Messages API format: {type:"image", source:{type:"base64", media_type, data}}
                             item.get("source").and_then(|s| {
+                                let stype = s.get("type").and_then(|t| t.as_str()).unwrap_or("base64");
+                                if stype == "url" {
+                                    return s.get("url").and_then(|u| u.as_str()).map(|u| u.to_string());
+                                }
                                 let data = s.get("data")?.as_str()?;
                                 let mt = s.get("media_type").and_then(|m| m.as_str()).unwrap_or("image/png");
-                                Some(Box::leak(format!("data:{};base64,{}", mt, data).into_boxed_str()) as &str)
+                                Some(format!("data:{};base64,{}", mt, data))
                             })
                         });
                     if let Some(u) = src {
-                        images_out.push(u.to_string());
+                        images_out.push(u);
+                        out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
                     }
-                    out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
                 }
             }
             out
