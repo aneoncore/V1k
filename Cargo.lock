@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "v1k-cli"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "v1k-core"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "serde",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "v1k-engine"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "v1k-server"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "v1k-tokenizer"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -563,10 +563,10 @@ impl CudaEngine {
                 let mut guard = proc_mtx.lock().await;
                 let _ = guard.stdin.write_all(b"QUIT\n").await;
                 let _ = guard.stdin.flush().await;
-                match tokio::time::timeout(std::time::Duration::from_secs(5), guard.child.wait()).await {
+                match tokio::time::timeout(std::time::Duration::from_secs(15), guard.child.wait()).await {
                     Ok(_) => {}
                     Err(_) => {
-                        warn!("v1k-engine: QUIT timed out, killing child");
+                        warn!("v1k-engine: QUIT timed out after 15s, killing child");
                         let _ = guard.child.kill().await;
                         let _ = guard.child.wait().await;
                     }
@@ -579,10 +579,10 @@ impl CudaEngine {
                     let _ = sin.flush().await;
                 }
                 let mut child = rt.child.lock().await;
-                match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+                match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
                     Ok(_) => {}
                     Err(_) => {
-                        warn!("v1k-engine: QUIT timed out, killing child");
+                        warn!("v1k-engine: QUIT timed out after 15s, killing child");
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                     }

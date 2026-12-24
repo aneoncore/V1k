@@ -262,6 +262,21 @@ impl EngineManager {
             final_ids = expanded;
         }
 
+        // Re-clamp max_new after image expansion: final_ids holds the exact token
+        // count sent to CUDA (C++ checks ids.size() + max_new + 8 <= max_ctx).
+        let max_avail = lm
+            .engine
+            .max_context
+            .saturating_sub(final_ids.len().saturating_add(8));
+        if max_avail == 0 {
+            bail!(
+                "This model's maximum context length is {} tokens, but your prompt (with images) resulted in {} tokens.",
+                lm.engine.max_context,
+                final_ids.len()
+            );
+        }
+        let max_new = max_new.min(max_avail);
+
         let merged = sampling.merge_defaults(&lm.profile.sampling);
         let mut combined_temp: Option<PathBuf> = None;
         let single_emb: Option<PathBuf> = if emb_paths.len() > 1 {
